@@ -1,0 +1,24 @@
+# Build artifacts
+build/
+dist/
+*.egg-info/
+*.so
+*.o
+*.cubin
+*.ptx
+*.fatbin
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local third-party clones & raw benchmark logs
+integrations/
+benchmarks/results/
+
+# OS / Editor
+.DS_Store
+*.swp
+.vscode/
+.idea/

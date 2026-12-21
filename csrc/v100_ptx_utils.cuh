@@ -1,0 +1,290 @@
+#pragma once
+
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cstdint>
+#include <cmath>
+#include <type_traits>
+
+namespace v100_fa {
+
+// Volta SM_70 PTX primitives (ex2/rcp/HMMA.884).
+
+__device__ __forceinline__ float fast_exp2(float x) {
+    float res;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(res) : "f"(x));
+    return res;
+}
+
+__device__ __forceinline__ float fast_rcp(float x) {
+    float res;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(res) : "f"(x));
+    return res;
+}
+
+__device__ __forceinline__ float fast_tanh(float x) {
+    // Accurate fast tanh via exp2: tanh(x) = (e^(2x) - 1) / (e^(2x) + 1) = 1 - 2 / (e^(2x) + 1)
+    // Clamp to avoid overflow/NaN in exp2
+    x = fmaxf(-9.0f, fminf(9.0f, x));
+    float e2x = fast_exp2(x * 2.8853900817779268f); // 2 * log2(e)
+    return 1.0f - 2.0f * fast_rcp(e2x + 1.0f);
+}
+
+__device__ __forceinline__ uint32_t pack_f32_to_h2(float a, float b) {
+    __half2 h2 = __float22half2_rn(make_float2(a, b));
+    return *reinterpret_cast<uint32_t*>(&h2);
+}
+
+// HMMA.884: D(8x8, f32) = A(8x4, row, f16) * B(4x8, col, f16) + C(8x8, f32)
+__device__ __forceinline__ void mma_m8n8k4_row_col(
+    float d[8], const uint32_t a0, const uint32_t a1, const uint32_t b0, const uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3, %4, %5, %6, %7}, "
+        "{%8, %9}, {%10, %11}, "
+        "{%0, %1, %2, %3, %4, %5, %6, %7};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),
+          "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+        : "r"(a0), "r"(a1), "r"(b0), "r"(b1)
+    );
+}
+
+// HMMA.884: D(8x8, f32) = A(8x4, row, f16) * B(4x8, row, f16) + C(8x8, f32)
+__device__ __forceinline__ void mma_m8n8k4_row_row(
+    float d[8], const uint32_t a0, const uint32_t a1, const uint32_t b0, const uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3, %4, %5, %6, %7}, "
+        "{%8, %9}, {%10, %11}, "
+        "{%0, %1, %2, %3, %4, %5, %6, %7};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),
+          "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+        : "r"(a0), "r"(a1), "r"(b0), "r"(b1)
+    );
+}
+
+// HMMA.884: D(8x8, f32) = A(8x4, col, f16) * B(4x8, row, f16) + C(8x8, f32)
+__device__ __forceinline__ void mma_m8n8k4_col_row(
+    float d[8], const uint32_t a0, const uint32_t a1, const uint32_t b0, const uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.col.row.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3, %4, %5, %6, %7}, "
+        "{%8, %9}, {%10, %11}, "
+        "{%0, %1, %2, %3, %4, %5, %6, %7};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),
+          "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+        : "r"(a0), "r"(a1), "r"(b0), "r"(b1)
+    );
+}
+
+// Stateless Philox-4x32-10 PRNG for reproducible fwd/bwd dropout.
+__device__ __forceinline__ uint4 philox4x32_10(uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3, uint64_t seed) {
+    uint32_t k0 = static_cast<uint32_t>(seed);
+    uint32_t k1 = static_cast<uint32_t>(seed >> 32);
+    constexpr uint32_t M0 = 0xD2511F53u;
+    constexpr uint32_t M1 = 0xCD9E8D57u;
+    constexpr uint32_t W0 = 0x9E3779B9u;
+    constexpr uint32_t W1 = 0xBB67AE85u;
+
+    #pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        uint32_t hi0 = __umulhi(M0, c0);
+        uint32_t lo0 = M0 * c0;
+        uint32_t hi1 = __umulhi(M1, c2);
+        uint32_t lo1 = M1 * c2;
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += W0;
+        k1 += W1;
+    }
+    return make_uint4(c0, c1, c2, c3);
+}
+
+// Returns 4 uniform floats in [0, 1) for a (bh, row, col_group) coordinate
+__device__ __forceinline__ float4 philox_uniform4(uint64_t seed, uint64_t offset, uint32_t bh, uint32_t row, uint32_t col_blk) {
+    uint4 u = philox4x32_10(col_blk, row, bh, static_cast<uint32_t>(offset), seed);
+    constexpr float INV_2_32 = 2.3283064365386963e-10f; // 1 / 2^32
+    return make_float4(u.x * INV_2_32, u.y * INV_2_32, u.z * INV_2_32, u.w * INV_2_32);
+}
+
+// Vectorized 128-bit tile loaders (contiguous and paged KV-cache).
+
+// Contiguous / strided Global -> Register (float4 = 8 halfs)
+template <int ROWS, int D_PAD, int NUM_THREADS, bool EXACT_D, bool FULL_INT = false>
+__device__ __forceinline__ void load_tile_g2r(
+    float4 regs[(ROWS * (D_PAD / 8)) / NUM_THREADS],
+    const __half* __restrict__ gmem,
+    int64_t g_stride_n,
+    int row_start,
+    int max_rows,
+    int d_actual,
+    int tid
+) {
+    constexpr int VECS_PER_ROW = D_PAD / 8;
+    constexpr int TOTAL_VECS = ROWS * VECS_PER_ROW;
+    static_assert(TOTAL_VECS % NUM_THREADS == 0, "Incomplete cooperative tile");
+    constexpr int ITERS = TOTAL_VECS / NUM_THREADS;
+    #pragma unroll
+    for (int i = 0; i < ITERS; ++i) {
+        int idx = tid + i * NUM_THREADS;
+        int r = idx / VECS_PER_ROW;
+        int c8 = idx % VECS_PER_ROW;
+        int g_r = row_start + r;
+        int col = c8 * 8;
+        if constexpr (FULL_INT) {
+            static_assert(EXACT_D);
+            regs[i] = *reinterpret_cast<const float4*>(gmem + (g_r * int(g_stride_n) + col));
+        } else if (g_r < max_rows && (EXACT_D || col + 8 <= d_actual)) {
+            regs[i] = *reinterpret_cast<const float4*>(gmem + (int64_t)g_r * g_stride_n + col);
+        } else if (!EXACT_D && g_r < max_rows && col < d_actual) {
+            __half tmp[8] = {};
+            const __half* src = gmem + (int64_t)g_r * g_stride_n + col;
+            for (int j = 0; j < 8 && col + j < d_actual; ++j) tmp[j] = src[j];
+            regs[i] = *reinterpret_cast<const float4*>(tmp);
+        } else {
+            regs[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+}
+
+// Paged KV-cache Global -> Register (supports vLLM block_table: [num_blocks, page_size, H_kv, D] or strided)
+template <int ROWS, int D_PAD, int NUM_THREADS, bool EXACT_D>
+__device__ __forceinline__ void load_paged_tile_g2r(
+    float4 regs[(ROWS * (D_PAD / 8)) / NUM_THREADS],
+    const __half* __restrict__ kv_cache_head_base, // K_cache + h_kv * k_stride_h
+    const int32_t* __restrict__ block_table_b,     // block_table[b]
+    int page_block_size,
+    int64_t kv_stride_block,                       // stride between physical pages
+    int64_t kv_stride_token,                       // stride between tokens within a page
+    int row_start,
+    int max_rows,
+    int d_actual,
+    int tid
+) {
+    constexpr int VECS_PER_ROW = D_PAD / 8;
+    constexpr int TOTAL_VECS = ROWS * VECS_PER_ROW;
+    static_assert(TOTAL_VECS % NUM_THREADS == 0, "Incomplete cooperative tile");
+    constexpr int ITERS = TOTAL_VECS / NUM_THREADS;
+    #pragma unroll
+    for (int i = 0; i < ITERS; ++i) {
+        int idx = tid + i * NUM_THREADS;
+        int r = idx / VECS_PER_ROW;
+        int c8 = idx % VECS_PER_ROW;
+        int g_r = row_start + r;
+        int col = c8 * 8;
+        if (g_r < max_rows && (EXACT_D || col + 8 <= d_actual)) {
+            int phys_blk = block_table_b[g_r / page_block_size];
+            int blk_off  = g_r % page_block_size;
+            const __half* ptr = kv_cache_head_base + (int64_t)phys_blk * kv_stride_block + (int64_t)blk_off * kv_stride_token + col;
+            regs[i] = *reinterpret_cast<const float4*>(ptr);
+        } else if (!EXACT_D && g_r < max_rows && col < d_actual) {
+            int phys_blk = block_table_b[g_r / page_block_size];
+            int blk_off  = g_r % page_block_size;
+            const __half* src = kv_cache_head_base + (int64_t)phys_blk * kv_stride_block + (int64_t)blk_off * kv_stride_token + col;
+            __half tmp[8] = {};
+            for (int j = 0; j < 8 && col + j < d_actual; ++j) tmp[j] = src[j];
+            regs[i] = *reinterpret_cast<const float4*>(tmp);
+        } else {
+            regs[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+}
+
+template <int ROWS, int D_PAD, int SMEM_STRIDE, int NUM_THREADS, bool SWIZZLE_K = false>
+__device__ __forceinline__ void store_tile_r2s(
+    __half* __restrict__ smem,
+    const float4 regs[(ROWS * (D_PAD / 8)) / NUM_THREADS],
+    int tid
+) {
+    constexpr int VECS_PER_ROW = D_PAD / 8;
+    constexpr int TOTAL_VECS = ROWS * VECS_PER_ROW;
+    static_assert(TOTAL_VECS % NUM_THREADS == 0, "Incomplete cooperative tile");
+    constexpr int ITERS = TOTAL_VECS / NUM_THREADS;
+    #pragma unroll
+    for (int i = 0; i < ITERS; ++i) {
+        int idx = tid + i * NUM_THREADS;
+        int r = idx / VECS_PER_ROW;
+        int c8 = idx % VECS_PER_ROW;
+        if constexpr (SWIZZLE_K) r ^= (r / (ROWS / 2)) * 4;
+        *reinterpret_cast<float4*>(smem + r * SMEM_STRIDE + c8 * 8) = regs[i];
+    }
+}
+
+// Swizzled V store for LDS.128: swaps upper 64b of even c8 with lower 64b of odd c8
+// So even c8 holds [dt*8 + 0..3, (dt+1)*8 + 0..3] (for half_id=0)
+// and odd c8 holds [dt*8 + 4..7, (dt+1)*8 + 4..7] (for half_id=1)
+template <int ROWS, int D_PAD, int SMEM_STRIDE, int NUM_THREADS>
+__device__ __forceinline__ void store_v_tile_r2s_lds128(
+    __half* __restrict__ smem,
+    const float4 regs[(ROWS * (D_PAD / 8)) / NUM_THREADS],
+    int tid
+) {
+    constexpr int VECS_PER_ROW = D_PAD / 8;
+    constexpr int TOTAL_VECS = ROWS * VECS_PER_ROW;
+    static_assert(TOTAL_VECS % NUM_THREADS == 0, "Incomplete cooperative tile");
+    constexpr int ITERS = TOTAL_VECS / NUM_THREADS;
+    static_assert(VECS_PER_ROW % 2 == 0);
+    const bool is_odd = (tid & 1) != 0;
+    #pragma unroll
+    for (int i = 0; i < ITERS; ++i) {
+        int idx = tid + i * NUM_THREADS;
+        int r = idx / VECS_PER_ROW;
+        int c8 = idx % VECS_PER_ROW;
+        uint4 v = *reinterpret_cast<const uint4*>(&regs[i]);
+        // Even thread sends (z, w); odd thread sends (x, y)
+        uint32_t sx = is_odd ? v.x : v.z;
+        uint32_t sy = is_odd ? v.y : v.w;
+        uint32_t rx = __shfl_xor_sync(0xffffffff, sx, 1);
+        uint32_t ry = __shfl_xor_sync(0xffffffff, sy, 1);
+        uint4 out_v;
+        if (!is_odd) {
+            out_v = make_uint4(v.x, v.y, rx, ry);
+        } else {
+            out_v = make_uint4(rx, ry, v.z, v.w);
+        }
+        *reinterpret_cast<uint4*>(smem + r * SMEM_STRIDE + c8 * 8) = out_v;
+    }
+}
+
+template <int ROWS, int D_PAD, int SMEM_STRIDE, int NUM_THREADS, bool EXACT_D, bool SWIZZLE = false>
+__device__ __forceinline__ void load_tile_g2s(
+    __half* __restrict__ smem,
+    const __half* __restrict__ gmem,
+    int64_t g_stride_n,
+    int row_start,
+    int max_rows,
+    int d_actual,
+    int tid
+) {
+    constexpr int VECS_PER_ROW = D_PAD / 8;
+    constexpr int TOTAL_VECS = ROWS * VECS_PER_ROW;
+    #pragma unroll
+    for (int idx = tid; idx < TOTAL_VECS; idx += NUM_THREADS) {
+        int r = idx / VECS_PER_ROW;
+        int c8 = idx % VECS_PER_ROW;
+        int g_r = row_start + r;
+        int col = c8 * 8;
+        float4 val;
+        if (g_r < max_rows && (EXACT_D || col + 8 <= d_actual)) {
+            val = *reinterpret_cast<const float4*>(gmem + (int64_t)g_r * g_stride_n + col);
+        } else if (!EXACT_D && g_r < max_rows && col < d_actual) {
+            __half tmp[8] = {};
+            const __half* src = gmem + (int64_t)g_r * g_stride_n + col;
+            for (int j = 0; j < 8 && col + j < d_actual; ++j) tmp[j] = src[j];
+            val = *reinterpret_cast<const float4*>(tmp);
+        } else {
+            val = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        if constexpr (SWIZZLE) r ^= (r / (ROWS / 2)) * 4;
+        // Unpadded D256 stationary K/V rows use an XOR on 16-byte vectors.
+        if constexpr (SMEM_STRIDE == D_PAD) col ^= (r & 7) * 8;
+        *reinterpret_cast<float4*>(smem + r * SMEM_STRIDE + col) = val;
+    }
+}
+
+} // namespace v100_fa
