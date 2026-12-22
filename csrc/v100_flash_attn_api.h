@@ -54,6 +54,8 @@ struct FlashAttnFwdParams {
     // Varlen (Ragged batching)
     const int32_t* __restrict__ cu_seqlens_q; // nullptr if fixed-length
     const int32_t* __restrict__ cu_seqlens_k; // nullptr if fixed-length
+    int total_q;                              // optional total Q tokens in varlen mode (0 = unknown)
+    int total_k;                              // optional total K tokens in varlen mode (0 = unknown)
 
     // Paged KV-cache (vLLM / SGLang)
     const int32_t* __restrict__ block_table;  // nullptr if contiguous; [B, max_num_blocks_per_seq]

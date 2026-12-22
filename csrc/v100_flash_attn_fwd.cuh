@@ -16,19 +16,22 @@ template <
     bool EXACT_D,
     bool HAS_FEATURES,
     bool IS_PAGED,
-    int MIN_BLOCKS,
     bool SEPARATE_KV = false,
     bool WIDE_V = false,
     bool SWIZZLE_K = true,
     int PACK_G = 0,
     bool COMPACT = (D_PAD == 256 && BC == 16),
-    typename Payload = FlashAttnFwdParams
+    bool FULL_INT = false
 >
-__global__ void __launch_bounds__(NUM_WARPS * 32, MIN_BLOCKS)
-flash_attn_fwd_sm70_kernel(const Payload args, float* partial = nullptr, float* partial_lse = nullptr) {
-    const FlashAttnFwdParams p = args;
-    // The dense dispatcher verifies complete K/V tiles and 32-bit row offsets.
-    constexpr bool FULL_INT = D_PAD == 256 && std::is_same_v<Payload, DenseFwdArgs>;
+__device__ __forceinline__ void flash_attn_fwd_tile_body(
+    const FlashAttnFwdParams& p,
+    __half* __restrict__ smem,
+    int b,
+    int h_q,
+    int q_block_idx,
+    float* partial,
+    float* partial_lse
+) {
     constexpr int NUM_THREADS = NUM_WARPS * 32;
     constexpr int BR = NUM_WARPS * (COMPACT ? 8 : 16);
     constexpr int SMEM_STRIDE = D_PAD + 8;
@@ -44,7 +47,6 @@ flash_attn_fwd_sm70_kernel(const Payload args, float* partial = nullptr, float* 
     constexpr int G = PACK_G > 0 ? PACK_G : 1;
     static_assert(!WIDE_V || (D_HALF_TILES % 2 == 0));
     static_assert(PACK_G == 0 || (EXACT_D && !HAS_FEATURES));
-    extern __shared__ __half smem[];
     __half* Q_smem  = smem;
     __half* KV_smem = Q_smem + BR * SMEM_STRIDE;
 
@@ -58,10 +60,7 @@ flash_attn_fwd_sm70_kernel(const Payload args, float* partial = nullptr, float* 
     const int half_id = lane >> 4;
     const int t = lane & 3;
 
-    const int q_block_idx = IS_CAUSAL ? (gridDim.x - 1 - blockIdx.x) : blockIdx.x;
-    const int bh = blockIdx.y * G;
-    const int b = bh / p.H_q;
-    const int h_q = bh % p.H_q;
+    const int bh = b * p.H_q + h_q;
     const int h_kv = h_q / (p.H_q / p.H_kv);
 
     // Resolve per-batch sequence lengths & base pointers (fixed / varlen / paged)
@@ -568,14 +567,84 @@ flash_attn_fwd_sm70_kernel(const Payload args, float* partial = nullptr, float* 
     }
 }
 
+template <
+    int D_PAD,
+    int BC,
+    int NUM_WARPS,
+    bool IS_CAUSAL,
+    bool EXACT_D,
+    bool HAS_FEATURES,
+    bool IS_PAGED,
+    int MIN_BLOCKS,
+    bool SEPARATE_KV = false,
+    bool WIDE_V = false,
+    bool SWIZZLE_K = true,
+    int PACK_G = 0,
+    bool COMPACT = (D_PAD == 256 && BC == 16),
+    typename Payload = FlashAttnFwdParams
+>
+__global__ void __launch_bounds__(NUM_WARPS * 32, MIN_BLOCKS)
+flash_attn_fwd_sm70_kernel(const Payload args, float* partial = nullptr, float* partial_lse = nullptr) {
+    const FlashAttnFwdParams p = args;
+    constexpr bool FULL_INT = D_PAD == 256 && std::is_same_v<Payload, DenseFwdArgs>;
+    constexpr int G = PACK_G > 0 ? PACK_G : 1;
+    extern __shared__ __half smem[];
+    const int q_block_idx = IS_CAUSAL ? (gridDim.x - 1 - blockIdx.x) : blockIdx.x;
+    const int bh = blockIdx.y * G;
+    const int b = bh / p.H_q;
+    const int h_q = bh % p.H_q;
+    flash_attn_fwd_tile_body<D_PAD, BC, NUM_WARPS, IS_CAUSAL, EXACT_D, HAS_FEATURES,
+                             IS_PAGED, SEPARATE_KV, WIDE_V, SWIZZLE_K, PACK_G, COMPACT, FULL_INT>(
+        p, smem, b, h_q, q_block_idx, partial, partial_lse
+    );
+}
+
+} // namespace v100_fa
+
+#include "v100_persistent_fwd.cuh"
+
+namespace v100_fa {
+
 // Forward host dispatcher.
 template <int D_PAD, int BC, int NUM_WARPS, bool EXACT_D, bool HAS_FEATURES, bool IS_PAGED, int MIN_BLOCKS,
           bool SEPARATE_KV = false, bool WIDE_V = false, bool WIDE_CAUSAL = WIDE_V>
 inline cudaError_t dispatch_fwd_causal(const FlashAttnFwdParams& p, cudaStream_t stream) {
     constexpr int BR = NUM_WARPS * (D_PAD == 256 && BC == 16 ? 8 : 16);
     constexpr int SMEM_BYTES = (BR + (SEPARATE_KV ? 2 : 1) * BC) * (D_PAD + 8) * sizeof(__half);
-    dim3 grid((p.N_q + BR - 1) / BR, p.B * p.H_q);
+    const int max_q_blks = (p.N_q + BR - 1) / BR;
     dim3 block(NUM_WARPS * 32);
+
+    // Persistent longest-KV-first work-stealing scheduler for unbalanced / mixed varlen batches.
+    const int pv_mode = persistent_varlen_mode();
+    const bool varlen_unbalanced =
+        (p.total_q > 0 && int64_t(p.B) * p.N_q * 4 > int64_t(p.total_q) * 5) ||
+        (p.total_k > 0 && int64_t(p.B) * p.N_kv * 4 > int64_t(p.total_k) * 5) ||
+        (p.total_q == 0 && p.total_k == 0);
+    if (p.cu_seqlens_q != nullptr && p.B >= 2 && max_q_blks > 0 &&
+        p.B <= 65535 && max_q_blks <= 65535 &&
+        int64_t(p.B) * max_q_blks <= kPersistentFwdMaxItems &&
+        (pv_mode == 1 || (pv_mode < 0 && varlen_unbalanced))) {
+        uint32_t* sched = nullptr;
+        uint32_t gen = 0;
+        if (get_persistent_fwd_sched(sched, gen)) {
+            constexpr bool compact = D_PAD == 256 && BC == 16;
+            int64_t max_work = int64_t(p.B) * max_q_blks * p.H_q;
+            int ctas = 80 * MIN_BLOCKS;
+            if (max_work < ctas) ctas = int(max_work);
+            if (ctas < 1) ctas = 1;
+            auto pk = p.is_causal
+                ? flash_attn_fwd_persistent_varlen_kernel<D_PAD,BC,NUM_WARPS,true,EXACT_D,HAS_FEATURES,
+                      IS_PAGED,MIN_BLOCKS,SEPARATE_KV,WIDE_CAUSAL,true,compact>
+                : flash_attn_fwd_persistent_varlen_kernel<D_PAD,BC,NUM_WARPS,false,EXACT_D,HAS_FEATURES,
+                      IS_PAGED,MIN_BLOCKS,SEPARATE_KV,WIDE_V,true,compact>;
+            if constexpr (SMEM_BYTES > 49152)
+                cudaFuncSetAttribute(pk, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
+            pk<<<dim3(ctas), block, SMEM_BYTES, stream>>>(p, sched, gen);
+            return cudaGetLastError();
+        }
+    }
+
+    dim3 grid(max_q_blks, p.B * p.H_q);
     auto run = [&](const auto& args) {
         using Payload = std::decay_t<decltype(args)>;
         constexpr bool compact = D_PAD == 256 && BC == 16;

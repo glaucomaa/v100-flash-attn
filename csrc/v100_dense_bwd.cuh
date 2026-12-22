@@ -38,9 +38,11 @@ __device__ __forceinline__ const __half* at(const __half* tile, int row, int col
 // One block owns M complete gradient rows. Each pass streams N rows
 // of the other sequence. For D >= 128, paired warps split dK and dV
 // to keep only one FP32 accumulator per lane and output fragment.
-template<int D, int M, int N, int W, bool KV, bool Causal, int MinBlocks, int Pad, int Unroll>
-__global__ void __launch_bounds__(W*32,MinBlocks)
-grad(const Args p) {
+template<int D, int M, int N, int W, bool KV, bool Causal, int Pad, int Unroll>
+__device__ __forceinline__ void grad_tile_body(
+    const Args p, __half* __restrict__ sm, int bh, int m0,
+    uint32_t* wait_ptr = nullptr, uint32_t wait_target = 0u
+) {
     constexpr bool PAIR = KV && D >= 128;
     constexpr bool Both = KV && !PAIR;
     constexpr bool Prefetch = D <= 64 || D == 128 || (D == 256 && KV);
@@ -68,20 +70,26 @@ grad(const Args p) {
         if constexpr (D != 96) return col0 + 8*qk + j*16;
         else return col0 + qk * (X/2) + j*8;
     };
-    const int bh = blockIdx.y;
     const int head = bh % p.H_q, batch = bh / p.H_q;
     const int pitch = int(p.q_stride_n);
     const int base = batch*int(p.q_stride_b) + head*int(p.q_stride_h);
-    const int m0 = (Causal && !KV ? gridDim.x-1-blockIdx.x : blockIdx.x)*M;
     const int a0 = base + m0*pitch;
     const int ls = bh*p.N_q;
-    extern __shared__ __half sm[];
     __half* A = sm;
     __half* B = A + M*S;
     __half* U = B + M*S;
     __half* V = U + N*S;
     stage<D,S,M,T,false>(A, (KV ? p.K : p.Q) + a0, pitch);
     stage<D,S,M,T,false>(B, (KV ? p.V : p.dO) + a0, pitch);
+    // Software PDL: overlap K/V HBM->SMEM staging with tail dQ writes to Delta[bh].
+    if constexpr (KV) {
+        if (wait_ptr != nullptr) {
+            if (tid == 0) {
+                while (atomicAdd(wait_ptr, 0u) < wait_target) {}
+                __threadfence();
+            }
+        }
+    }
     __syncthreads();
     float l[2], delta[2];
     if constexpr (!KV) {
@@ -303,6 +311,31 @@ grad(const Args p) {
     }
 }
 
+template<int D, int M, int N, int W, bool KV, bool Causal, int Pad, int Unroll>
+__device__ __noinline__ void grad_tile(
+    const Args p, __half* __restrict__ sm, int bh, int m0,
+    uint32_t* wait_ptr = nullptr, uint32_t wait_target = 0u
+) {
+    grad_tile_body<D, M, N, W, KV, Causal, Pad, Unroll>(p, sm, bh, m0, wait_ptr, wait_target);
+}
+
+template<int D, int M, int N, int W, bool KV, bool Causal, int MinBlocks, int Pad, int Unroll>
+__global__ void __launch_bounds__(W*32,MinBlocks)
+grad(const Args p) {
+    extern __shared__ __half sm[];
+    const int bh = blockIdx.y;
+    const int m0 = (Causal && !KV ? gridDim.x - 1 - blockIdx.x : blockIdx.x) * M;
+    grad_tile_body<D, M, N, W, KV, Causal, Pad, Unroll>(p, sm, bh, m0);
+}
+
+} // namespace dense_bwd
+} // namespace v100_fa
+
+#include "v100_persistent_bwd.cuh"
+
+namespace v100_fa {
+namespace dense_bwd {
+
 // Bound the int addressing in the kernel, including the final row, and
 // require a common packed layout. Mixed strides keep the general kernel.
 inline bool eligible(const FlashAttnBwdParams& p) {
@@ -341,13 +374,19 @@ inline void launch_tile(const FlashAttnBwdParams& p, cudaStream_t stream) {
 }
 
 inline cudaError_t launch(const FlashAttnBwdParams& p, cudaStream_t stream) {
+    const int pmode = persistent_bwd_mode();
+    const bool enough_heads = p.B * p.H_q >= 16;
     switch (p.D) {
         // D, KV, M, N, warps, min blocks, padding, dot unroll
         case 32:
+            if ((pmode == 1 || (pmode < 0 && enough_heads && p.N_q >= 1024)) &&
+                launch_persistent_pair<32, 64,32, 32,32, 4,4,8, 4,2>(p, stream)) break;
             launch_tile<32, false, 64,32,4,4,8,4>(p,stream);
             launch_tile<32, true,  32,32,4,4,8,2>(p,stream);
             break;
         case 64:
+            if ((pmode == 1 || (pmode < 0 && enough_heads)) &&
+                launch_persistent_pair<64, 64,16, 32,16, 4,4,8, 4,4>(p, stream)) break;
             launch_tile<64, false, 64,16,4,4,8,4>(p,stream);
             launch_tile<64, true,  32,16,4,4,8,4>(p,stream);
             break;
@@ -356,6 +395,8 @@ inline cudaError_t launch(const FlashAttnBwdParams& p, cudaStream_t stream) {
             launch_tile<96, true,  64,32,4,2,8,6>(p,stream);
             break;
         case 128:
+            if ((pmode == 1 || (pmode < 0 && enough_heads && p.N_q <= 1024)) &&
+                launch_persistent_pair<128, 64,32, 64,16, 8,2,0, 4,7>(p, stream)) break;
             launch_tile<128,false, 64,32,8,2,0,4>(p,stream);
             launch_tile<128,true,  64,16,8,2,0,7>(p,stream);
             break;

@@ -285,6 +285,8 @@ std::tuple<torch::Tensor, torch::Tensor> v100_varlen_fwd(
     p.o_stride_n = out.stride(0); p.o_stride_h = out.stride(1);
     p.cu_seqlens_q = cu_q.data_ptr<int32_t>();
     p.cu_seqlens_k = cu_k.data_ptr<int32_t>();
+    p.total_q = (int)q.size(0);
+    p.total_k = (int)k.size(0);
 
     torch::Tensor lse;
     if (return_lse) {

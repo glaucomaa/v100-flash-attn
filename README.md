@@ -3,7 +3,7 @@
 FP16 FlashAttention, FlashDecoding, and deterministic backward for **Tesla V100 (`sm_70`)** built on raw `HMMA.884` (`mma.sync.aligned.m8n8k4`) PTX.
 
 - Interfaces: PyTorch SDPA (`BHSD`), FlashAttention (`BSHD` / `THD` varlen / paged KV-cache), xFormers (`BMHK`), and a standalone **C ABI** (`libv100_flash_attn.so`, links only `libcudart`).
-- **0 register spills** across all 256 compiled `sm_70` specializations (`ptxas -v -warn-spills`).
+- **0 register spills** across all 336 compiled `sm_70` specializations (`ptxas -v -warn-spills`).
 - Verified on V100-SXM3-32GB (CUDA 12.8 / PyTorch 2.10): **2718/2718** official PyTorch CUDA SDPA tests, **0** `compute-sanitizer` errors/hazards.
 
 ---
@@ -12,8 +12,8 @@ FP16 FlashAttention, FlashDecoding, and deterministic backward for **Tesla V100 
 
 | Competitor | Scope | Wins | Speedup |
 |---|---|---:|---:|
-| **PyTorch 2.10 CUTLASS** | Dense Fwd / Bwd / Decode (`5×`) | **25/25** | **1.23–1.83×** Fwd · **1.33–1.80×** Bwd · **4.68–12.18×** Decode |
-| **`ai-bond/flash-attention-v100`** | Dense Fwd / Bwd / Decode (`5×`) | **25/25** | **1.10–2.01×** Fwd · **1.13–1.75×** Bwd · **9.93–23.21×** Decode |
+| **PyTorch 2.10 CUTLASS** | Dense Fwd / Bwd / Decode (`5×`) | **25/25** | **1.23–1.99×** Fwd · **1.34–1.81×** Bwd · **4.68–12.18×** Decode |
+| **`ai-bond/flash-attention-v100`** | Dense Fwd / Bwd / Decode (`5×`) | **25/25** | **1.11–1.98×** Fwd · **1.14–1.79×** Bwd · **9.93–23.21×** Decode |
 | **`1CatAI/1CatRT v2.0.0`** (C ABI) | Prefill / Direct / Plan / ×32 (`5×`) | **49/49** | **1.09–2.09×** Prefill · **1.04–1.16×** Direct · **1.07–1.60×** Plan |
 | **`llama.cpp`** (`FLASH_ATTN_EXT`) | Causal Prefill `D=64/128/256` (`5×`) | **8/8** | **1.23–4.23×** |
 | **`xFormers 0.0.31`** (`BMHK`) | Fwd + Bwd `D=32..256` (C0/C1) | **24/24** | **1.12–2.78×** |
@@ -27,23 +27,23 @@ FP16 FlashAttention, FlashDecoding, and deterministic backward for **Tesla V100 
 
 | Pass | Config `(B, N, Hq/Hk, D, causal)` | `v100_flash_attn` | PyTorch CUTLASS | vs CUTLASS | `ai-bond` | vs `ai-bond` |
 |---|---|---:|---:|---:|---:|---:|
-| **Fwd** | `(4, 1024, 16/16, 64, F)` | **0.377** `[0.352–0.378]` | 0.691 `[0.689–0.692]` | **1.83×** | 0.609 `[0.592–0.615]` | **1.62×** |
-| **Fwd** | `(4, 2048, 16/16, 64, F)` | **1.333** `[1.244–1.339]` | 2.101 `[2.067–2.110]` | **1.58×** | 1.914 `[1.905–2.061]` | **1.44×** |
-| **Fwd** | `(4, 2048, 16/16, 64, T)` | **0.728** `[0.674–0.729]` | 1.211 `[1.209–1.223]` | **1.66×** | 1.465 `[1.458–1.564]` | **2.01×** |
-| **Fwd** | `(4, 1024, 16/16, 128, F)` | **0.759** `[0.758–0.764]` | 0.935 `[0.893–0.937]` | **1.23×** | 1.072 `[1.064–1.107]` | **1.41×** |
-| **Fwd** | `(4, 2048, 16/16, 128, F)` | **2.813** `[2.798–2.819]` | 3.566 `[3.536–3.592]` | **1.27×** | 3.742 `[3.726–3.981]` | **1.33×** |
-| **Fwd** | `(4, 2048, 16/16, 128, T)` | **1.501** `[1.488–1.505]` | 1.981 `[1.893–1.998]` | **1.32×** | 2.087 `[2.085–2.239]` | **1.39×** |
-| **Fwd** | `(2, 4096, 32/8, 128, T)` | **5.563** `[5.555–5.663]` | 7.377 `[7.367–7.501]` | **1.33×** | 7.400 `[7.330–7.644]` | **1.33×** |
-| **Fwd** | `(2, 2048, 16/16, 256, F)` | **3.273** `[3.251–3.383]` | 5.192 `[5.182–5.207]` | **1.59×** | 3.604 `[3.591–3.699]` | **1.10×** |
-| **Fwd** | `(2, 2048, 16/16, 256, T)` | **1.745** `[1.712–1.806]` | 2.800 `[2.794–2.812]` | **1.60×** | 2.020 `[1.998–2.147]` | **1.16×** |
-| **Bwd** | `(4, 1024, 16/16, 64, F)` | **1.668** `[1.650–1.681]` | 2.405 `[2.400–2.409]` | **1.44×** | 2.818 `[2.811–2.857]` | **1.69×** |
-| **Bwd** | `(4, 2048, 16/16, 64, F)` | **5.806** `[5.799–5.845]` | 7.735 `[7.727–7.752]` | **1.33×** | 9.891 `[9.885–10.249]` | **1.70×** |
-| **Bwd** | `(4, 2048, 16/16, 64, T)` | **3.223** `[3.134–3.232]` | 4.671 `[4.666–4.677]` | **1.45×** | 5.647 `[5.630–5.737]` | **1.75×** |
-| **Bwd** | `(4, 1024, 16/16, 128, F)` | **2.797** `[2.731–2.802]` | 3.814 `[3.804–3.822]` | **1.36×** | 4.181 `[4.171–4.309]` | **1.50×** |
-| **Bwd** | `(4, 2048, 16/16, 128, F)` | **9.684** `[9.645–9.937]` | 13.933 `[13.911–13.952]` | **1.44×** | 15.471 `[15.460–15.612]` | **1.60×** |
-| **Bwd** | `(4, 2048, 16/16, 128, T)` | **5.468** `[5.431–5.497]` | 7.860 `[7.854–7.909]` | **1.44×** | 8.681 `[8.647–9.147]` | **1.59×** |
-| **Bwd** | `(2, 2048, 16/16, 256, F)` | **12.884** `[12.873–12.938]` | 23.157 `[23.120–23.196]` | **1.80×** | 15.789 `[15.761–15.812]` | **1.23×** |
-| **Bwd** | `(2, 2048, 16/16, 256, T)` | **7.219** `[7.155–7.247]` | 11.608 `[11.597–11.646]` | **1.61×** | 8.179 `[8.166–8.217]` | **1.13×** |
+| **Fwd** | `(4, 1024, 16/16, 64, F)` | **0.347** `[0.346–0.378]` | 0.691 `[0.688–0.693]` | **1.99×** | 0.603 `[0.578–0.606]` | **1.74×** |
+| **Fwd** | `(4, 2048, 16/16, 64, F)` | **1.325** `[1.232–1.325]` | 2.087 `[2.071–2.096]` | **1.57×** | 1.929 `[1.894–2.066]` | **1.46×** |
+| **Fwd** | `(4, 2048, 16/16, 64, T)` | **0.735** `[0.671–0.737]` | 1.207 `[1.206–1.210]` | **1.64×** | 1.457 `[1.456–1.571]` | **1.98×** |
+| **Fwd** | `(4, 1024, 16/16, 128, F)` | **0.759** `[0.757–0.765]` | 0.937 `[0.888–0.940]` | **1.23×** | 1.062 `[1.059–1.103]` | **1.40×** |
+| **Fwd** | `(4, 2048, 16/16, 128, F)` | **2.786** `[2.784–2.798]` | 3.561 `[3.515–3.595]` | **1.28×** | 3.736 `[3.730–3.951]` | **1.34×** |
+| **Fwd** | `(4, 2048, 16/16, 128, T)` | **1.492** `[1.489–1.506]` | 1.965 `[1.945–2.003]` | **1.32×** | 2.086 `[2.083–2.205]` | **1.40×** |
+| **Fwd** | `(2, 4096, 32/8, 128, T)` | **5.530** `[5.520–5.596]` | 7.354 `[7.294–7.425]` | **1.33×** | 7.334 `[7.320–7.834]` | **1.33×** |
+| **Fwd** | `(2, 2048, 16/16, 256, F)` | **3.253** `[3.239–3.321]` | 5.204 `[5.191–5.215]` | **1.60×** | 3.608 `[3.603–3.660]` | **1.11×** |
+| **Fwd** | `(2, 2048, 16/16, 256, T)` | **1.717** `[1.689–1.737]` | 2.807 `[2.801–2.814]` | **1.63×** | 2.033 `[2.000–2.109]` | **1.18×** |
+| **Bwd** | `(4, 1024, 16/16, 64, F)` | **1.593** `[1.554–1.598]` | 2.374 `[2.372–2.380]` | **1.49×** | 2.792 `[2.774–2.794]` | **1.75×** |
+| **Bwd** | `(4, 2048, 16/16, 64, F)` | **5.783** `[5.723–5.788]` | 7.723 `[7.702–7.730]` | **1.34×** | 9.834 `[9.829–10.024]` | **1.70×** |
+| **Bwd** | `(4, 2048, 16/16, 64, T)` | **3.138** `[3.026–3.148]` | 4.662 `[4.639–4.668]` | **1.49×** | 5.610 `[5.605–5.865]` | **1.79×** |
+| **Bwd** | `(4, 1024, 16/16, 128, F)` | **2.672** `[2.599–2.675]` | 3.789 `[3.786–3.798]` | **1.42×** | 4.171 `[4.141–4.356]` | **1.56×** |
+| **Bwd** | `(4, 2048, 16/16, 128, F)` | **9.684** `[9.635–9.741]` | 13.922 `[13.916–13.930]` | **1.44×** | 15.362 `[15.358–15.398]` | **1.59×** |
+| **Bwd** | `(4, 2048, 16/16, 128, T)` | **5.429** `[5.423–5.489]` | 7.821 `[7.819–7.900]` | **1.44×** | 8.630 `[8.620–9.092]` | **1.59×** |
+| **Bwd** | `(2, 2048, 16/16, 256, F)` | **12.811** `[12.797–12.914]` | 23.149 `[23.123–23.155]` | **1.81×** | 15.751 `[15.710–15.835]` | **1.23×** |
+| **Bwd** | `(2, 2048, 16/16, 256, T)` | **7.131** `[7.125–7.208]` | 11.594 `[11.579–11.612]` | **1.63×** | 8.123 `[8.104–8.180]` | **1.14×** |
 
 </details>
 
@@ -173,7 +173,7 @@ Measured against upstream [`llama.cpp`](https://github.com/ggml-org/llama.cpp) `
 | Standalone C ABI Decode Plan (`test_decode_plan.py`) | **12/12 PASS** | Dual streams, CUDA Graph replay, guard bytes, invalid-arg rejection |
 | Core drop-in, I/O parity, varlen, paged KV, full suite | **ALL PASS** | `test_optimized_paths`, `test_dropin_apis`, `test_full_suite`, `check_io_parity` |
 | Resource + speed gates vs CUTLASS, `ai-bond`, xFormers | **167/167 PASS** | `49/49` binary + `24/24` xFormers + `14/14` training + `80/80` sweeps |
-| `ptxas` (`sm_70`) | **256/256 spill-free** | `0` bytes spill stores, `0` bytes spill loads |
+| `ptxas` (`sm_70`) | **336/336 spill-free** | `0` bytes spill stores, `0` bytes spill loads |
 | `compute-sanitizer` (`memcheck` & `racecheck`) | **0 errors / 0 hazards** | Forward, backward, paged decode, and Decode Plan |
 
 </details>
@@ -212,8 +212,42 @@ Full 36-layer **Qwen3-8B** (`H=4096, FFN=12288, GQA 32/8, D=128`, RMSNorm, QK-No
 
 | Batch × Seq | `v100_pt` | PyTorch CUTLASS | `ai-bond` | vs CUTLASS / `ai-bond` |
 |---|---:|---:|---:|---:|
-| `2 × 2048` | **681.7 ms** (**6009 tok/s**) | 705.6 ms (5805/s) | 724.5 ms (5654/s) | **1.04× / 1.06×** |
-| `1 × 4096` | **783.9 ms** (**5225 tok/s**) | 824.1 ms (4971/s) | 856.4 ms (4783/s) | **1.05× / 1.09×** |
+| `2 × 2048` | **681.6 ms** (**6009 tok/s**) | 702.3 ms (5832/s) | 722.9 ms (5666/s) | **1.03× / 1.06×** |
+| `1 × 4096` | **784.0 ms** (**5225 tok/s**) | 825.5 ms (4962/s) | 854.7 ms (4793/s) | **1.05× / 1.09×** |
+
+</details>
+
+<details>
+<summary><b>9. Persistent FA Megakernels: Varlen/Mixed Forward &amp; 1-Launch Backward (5×)</b></summary>
+
+Both persistent megakernels use zero-memset monotonic generation counters and L2 `atomicAdd` work-stealing with **0 register spills** and **0 `compute-sanitizer` errors/hazards** (`benchmarks/bench_persistent_megakernels.py`), bit-exact with legacy paths (`torch.equal`).
+
+**Persistent Varlen &amp; Mixed Chunked-Prefill/Decode Forward (`V100_FA_PERSISTENT_VARLEN=0` vs `1`, 5×, ms):**
+
+| Workload (`causal=True`) | Legacy Grid | Persistent Megakernel | Speedup |
+|---|---:|---:|---:|
+| Unbalanced `D=64` `[64, 64, 128, 256, 4096]` `32/8` | 1.407 `[1.275–1.415]` | **1.347** `[1.339–1.353]` | **1.04×** |
+| Unbalanced `D=128` `[64, 64, 128, 256, 4096]` `32/8` | 2.872 `[2.850–2.888]` | **2.746** `[2.732–2.766]` | **1.05×** |
+| Unbalanced `D=128` `[32..256, 8192]` `B=8` `32/8` | 10.897 `[10.857–10.923]` | **10.707** `[10.638–10.743]` | **1.02×** |
+| Unbalanced `D=256` `[64, 64, 128, 256, 4096]` `16/4` | 3.410 `[3.388–3.422]` | **3.325** `[3.305–3.366]` | **1.03×** |
+| Mixed `D=128` `1×512` prefill + `15×1` decode @ 4K | 1.257 `[1.256–1.337]` | **1.241** `[1.239–1.242]` | **1.01×** |
+| Mixed `D=128` `1×1024` prefill + `31×1` decode @ 4K | 2.851 `[2.840–2.875]` | **2.769** `[2.728–2.822]` | **1.03×** |
+| Mixed `D=128` `2×512` prefill + `30×1` decode @ 2–8K | 3.293 `[3.247–3.303]` | **2.881** `[2.881–2.897]` | **1.14×** |
+| Mixed `D=64` `1×1024` prefill + `31×1` decode @ 4K | 1.382 `[1.364–1.394]` | **1.356** `[1.345–1.363]` | **1.02×** |
+
+**Persistent Single-Launch Deterministic Backward with Software PDL (`Delta + dQ + dK/dV`, `K/V` staging overlapped with `Delta` tail, 5×, ms):**
+
+| Config `(B, H, N, D, causal)` | CUTLASS | 2-Pass `dense_bwd` | 1-Launch SW-PDL | vs 2-Pass | vs CUTLASS |
+|---|---:|---:|---:|---:|---:|
+| `(4, 16, 1024, 32, T)` | 1.170 | 0.638 | **0.602** `[0.601–0.605]` | **1.06×** | **1.94×** |
+| `(2, 16, 512, 64, T)` | 0.414 | 0.312 | **0.279** `[0.276–0.282]` | **1.12×** | **1.49×** |
+| `(4, 16, 1024, 64, F)` | 2.383 | 1.684 | **1.604** `[1.594–1.610]` | **1.05×** | **1.49×** |
+| `(4, 16, 1024, 64, T)` | 1.599 | 0.918 | **0.863** `[0.850–0.867]` | **1.06×** | **1.85×** |
+| `(4, 16, 2048, 64, F)` | 7.725 | 5.890 | **5.761** `[5.745–5.801]` | **1.02×** | **1.34×** |
+| `(4, 16, 2048, 64, T)` | 4.669 | 3.220 | **3.144** `[3.099–3.153]` | **1.02×** | **1.49×** |
+| `(2, 16, 512, 128, T)` | 0.593 | 0.425 | **0.357** `[0.354–0.359]` | **1.19×** | **1.66×** |
+| `(4, 16, 1024, 128, F)` | 3.782 | 2.751 | **2.658** `[2.633–2.658]` | **1.04×** | **1.42×** |
+| `(4, 16, 1024, 128, T)` | 2.593 | 1.656 | **1.628** `[1.625–1.632]` | **1.02×** | **1.59×** |
 
 </details>
 
@@ -221,8 +255,8 @@ Full 36-layer **Qwen3-8B** (`H=4096, FFN=12288, GQA 32/8, D=128`, RMSNorm, QK-No
 
 ## Kernels
 
-- **Forward** ([csrc/v100_flash_attn_fwd.cuh](csrc/v100_flash_attn_fwd.cuh)): 2×2 quad-pair `HMMA.884`, `S/P` stays in registers (no SMEM round-trip), XOR-swizzled `K`, optional paired `V` loads. Supports `D ∈ {32, 64, 72..120, 128, 256}`, GQA/MQA, varlen, sliding window, softcap, ALiBi, Philox dropout.
-- **Backward** ([csrc/v100_dense_bwd.cuh](csrc/v100_dense_bwd.cuh), [csrc/v100_flash_attn_bwd.cuh](csrc/v100_flash_attn_bwd.cuh)): deterministic zero-atomic 2-pass `HMMA.884`; fused `Delta` in `dQ`, warp-paired `dK/dV` for `D ≥ 128`, C++ autograd fast path.
+- **Forward** ([csrc/v100_flash_attn_fwd.cuh](csrc/v100_flash_attn_fwd.cuh), [csrc/v100_persistent_fwd.cuh](csrc/v100_persistent_fwd.cuh)): 2×2 quad-pair `HMMA.884`, `S/P` stays in registers (no SMEM round-trip), XOR-swizzled `K`, optional paired `V` loads, plus a 1-launch persistent varlen/mixed-batch scheduler (16-bucket longest-KV-first queue in L2). Supports `D ∈ {32, 64, 72..120, 128, 256}`, GQA/MQA, varlen, sliding window, softcap, ALiBi, Philox dropout.
+- **Backward** ([csrc/v100_dense_bwd.cuh](csrc/v100_dense_bwd.cuh), [csrc/v100_persistent_bwd.cuh](csrc/v100_persistent_bwd.cuh), [csrc/v100_flash_attn_bwd.cuh](csrc/v100_flash_attn_bwd.cuh)): deterministic zero-atomic `HMMA.884` with fused `Delta` in `dQ`, warp-paired `dK/dV` for `D ≥ 128`, C++ autograd fast path, and a 1-launch persistent work-stealing backward megakernel (`Delta + dQ + dK/dV` overlapped via per-head L2 readiness counters).
 - **Decode** ([csrc/v100_flash_decoding_hmma.cuh](csrc/v100_flash_decoding_hmma.cuh), [csrc/v100_flash_decoding.cuh](csrc/v100_flash_decoding.cuh)): 4-warp `HMMA.884` paged GQA (`G ∈ {4, 8}`, `D ∈ {128, 256}`), single-launch Split-K with last-CTA reduction, dedicated 8-KV-head `D=256` specialization, plus sub-warp 128-bit LDG fallback for contiguous/irregular/windowed/fused-append cases.
 
 ---
@@ -248,6 +282,8 @@ V100_FA_DECODE_SPLIT_BYTES=2097152 TORCH_CUDA_ARCH_LIST=7.0 python setup.py buil
 | `V100_FA_DECODE_SPLIT_BYTES=<N>` | Build | `0` | Enable Split-K decode with default byte cap `<N>` |
 | `V100_FA_SPLIT_BYTES=<N>` | Runtime | *(build)* | Override decode Split-K cap (`0` disables Split-K) |
 | `V100_FA_FUSED_BWD=1` | Runtime | `0` | Experimental single-pass atomic backward (off in deterministic mode) |
+| `V100_FA_PERSISTENT_VARLEN=0/1` | Runtime | *(auto)* | Toggle 1-launch persistent varlen / mixed-batch forward scheduler |
+| `V100_FA_PERSISTENT_BWD=0/1` | Runtime | *(auto)* | Toggle 1-launch persistent deterministic backward (`Delta + dQ + dK/dV`) |
 
 ---
 
@@ -303,6 +339,9 @@ python tests/run_pytorch_sdpa_tests.py
 # 5x repeated benchmarks + FP32 numerical error audit
 python benchmarks/bench_5x_suite.py --repeats 5 \
   --cat-so build_1cat/lib1cat_sm70.so --our-so build_c/libv100_flash_attn.so
+
+# Persistent FA megakernels A/B benchmark (varlen/mixed fwd + 1-launch bwd)
+python benchmarks/bench_persistent_megakernels.py --repeats 5
 
 # End-to-end single-GPU Qwen3-8B (FP16/INT8/INT4) & Qwen3-1.7B training benchmark
 python benchmarks/bench_e2e_llm.py --repeats 5 \
