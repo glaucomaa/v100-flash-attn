@@ -18,6 +18,7 @@ FP16 FlashAttention, FlashDecoding, and deterministic backward for **Tesla V100 
 | **`llama.cpp`** (`FLASH_ATTN_EXT`) | Causal Prefill `D=64/128/256` (`5×`) | **8/8** | **1.23–4.23×** |
 | **`xFormers 0.0.31`** (`BMHK`) | Fwd + Bwd `D=32..256` (C0/C1) | **24/24** | **1.12–2.78×** |
 | **PyTorch 2.10 MATH** | Causal Fwd / Decode (`5×`) | **11/11** | **9.68–25.77×** Fwd · **13.79–31.00×** Decode |
+| **End-to-End Qwen3-8B** (`1× V100`) | Prefill + Decode (`FP16 / INT8 / INT4`) | **All** | **79.5 tok/s** INT4 @ 16K (**6.40×** vs CUTLASS, **6.89×** vs `ai-bond`) |
 
 <details>
 <summary><b>1. Dense Forward &amp; Backward vs PyTorch CUTLASS &amp; ai-bond (5×, ms)</b></summary>
@@ -177,6 +178,45 @@ Measured against upstream [`llama.cpp`](https://github.com/ggml-org/llama.cpp) `
 
 </details>
 
+<details>
+<summary><b>8. End-to-End Qwen3-8B (FP16 / INT8 / INT4, B=1 &amp; B=4) &amp; Qwen3-1.7B Training on 1× V100 (5×)</b></summary>
+
+Full 36-layer **Qwen3-8B** (`H=4096, FFN=12288, GQA 32/8, D=128`, RMSNorm, QK-Norm, RoPE, SwiGLU) and 28-layer **Qwen3-1.7B** (`H=2048, FFN=6144, 16/8, D=128`) on 1× V100-32GB, swapping only the attention provider (`benchmarks/bench_e2e_llm.py`). Decode uses CUDA Graph replay for all PyTorch-stream providers (`v100_c` uses `v100_fa_decode_plan_run`) and fused `sm_70` dequant-GEMV for `W8A16` / `W4A16`.
+
+**36-Layer End-to-End Output Parity vs PyTorch MATH (FP16):**
+- Prefill `N=2048`: `v100_pt` / `v100_c` `mean_diff = 0.005207`, `max_diff = 0.037598` (matches CUTLASS `0.005213 / 0.037109`, `ai-bond` `0.005200 / 0.041016`).
+- Decode `kv=4096`: `v100_c` `mean_diff = 0.003912`, `max_diff = 0.020996` (CUTLASS `0.004055 / 0.019531`, `1CatRT` `0.004705 / 0.021973`, `ai-bond` `0.004720 / 0.023438`).
+
+**Qwen3-8B End-to-End Decode — Single-Stream `B=1, kv=16384` &amp; Batched `B=4, kv=4096` (36L, CUDA Graph, 5× median):**
+
+| Quant / Batch | `v100_c` (Plan) | `v100_pt` | PyTorch CUTLASS | `ai-bond` | PyTorch MATH | `v100_c` vs CUTL / `ai-bond` / MATH |
+|---|---:|---:|---:|---:|---:|---:|
+| **FP16** `B=1, 16K` (~14.4 GB) | **39.0 tok/s** (`25.6 ms`) | **38.8 tok/s** | 10.7 tok/s (`93.7 ms`) | 10.0 tok/s (`99.8 ms`) | 7.9 tok/s (`126.5 ms`) | **3.66× / 3.89× / 4.93×** |
+| **INT8** `B=1, 16K` (~7.2 GB) | **63.6 tok/s** (`15.7 ms`) | **63.2 tok/s** | 12.0 tok/s (`83.6 ms`) | 11.1 tok/s (`89.9 ms`) | 8.6 tok/s (`116.7 ms`) | **5.32× / 5.72× / 7.42×** |
+| **INT4** `B=1, 16K` (~3.6 GB) | **79.0 tok/s** (`12.7 ms`) | **78.3 tok/s** | 12.4 tok/s (`80.5 ms`) | 11.5 tok/s (`86.8 ms`) | 8.8 tok/s (`113.6 ms`) | **6.36× / 6.86× / 8.98×** |
+| **FP16** `B=4, 4K` (total tok/s) | **135.0 tok/s** (`29.6 ms`) | **134.7 tok/s** | 59.0 tok/s (`67.8 ms`) | 62.8 tok/s (`63.7 ms`) | 33.1 tok/s (`120.7 ms`) | **2.29× / 2.15× / 4.07×** |
+| **INT8** `B=4, 4K` (total tok/s) | **105.1 tok/s** (`38.1 ms`) | **105.0 tok/s** | 52.5 tok/s (`76.3 ms`) | 55.5 tok/s (`72.1 ms`) | 31.0 tok/s (`128.8 ms`) | **2.00× / 1.89× / 3.38×** |
+| **INT4** `B=4, 4K` (total tok/s) | **156.1 tok/s** (`25.6 ms`) | **155.9 tok/s** | 62.9 tok/s (`63.6 ms`) | 67.1 tok/s (`59.6 ms`) | 34.3 tok/s (`116.8 ms`) | **2.48× / 2.33× / 4.56×** |
+
+*(Additional `B=1` INT4 points: `kv=4096` **93.2 tok/s** vs 37.8 CUTLASS / 33.6 `ai-bond` / 28.8 MATH; `kv=8192` **87.9 tok/s** vs 23.7 CUTLASS / 20.5 `ai-bond` / 15.7 MATH. Fair Eager-vs-Eager check at `B=1, kv=16384` where `1CatRT` uses its external session stream: `v100_c_eager` `32.78 / 29.56 / 30.15 ms` vs `1CatRT` `32.82 / 29.58 / 30.18 ms` in FP16 / INT8 / INT4, both host-dispatch-bound in Python eager; see Table 3 for isolated C ABI decode.)*
+
+**Qwen3-8B End-to-End Prefill (FP16, `B=1`, 36 layers, TTFT &amp; tok/s, 5×):**
+
+| SeqLen | `v100_pt` / `v100_c` | PyTorch CUTLASS | `ai-bond` | `1CatRT v2.0.0` | PyTorch MATH |
+|---|---:|---:|---:|---:|---:|
+| `N=2048` | **413.1 ms** (**4958 tok/s**) | 423.2 ms (4840/s) | 424.5 ms (4825/s) | 429.2 ms (4771/s) | 797.8 ms (2567/s) |
+| `N=4096` | **856.6 ms** (**4781 tok/s**) | 898.4 ms (4559/s) | 900.4 ms (4549/s) | 927.0 ms (4418/s) | 2411.3 ms (1699/s) |
+| `N=8192` | **1903.0 ms** (**4305 tok/s**) | 2067.8 ms (3962/s) | 2061.4 ms (3974/s) | 2195.3 ms (3732/s) | OOM (32 GB) |
+
+**Qwen3-1.7B End-to-End Training Step (FP16, 28 layers, Fwd + Bwd, 5×):**
+
+| Batch × Seq | `v100_pt` | PyTorch CUTLASS | `ai-bond` | vs CUTLASS / `ai-bond` |
+|---|---:|---:|---:|---:|
+| `2 × 2048` | **681.7 ms** (**6009 tok/s**) | 705.6 ms (5805/s) | 724.5 ms (5654/s) | **1.04× / 1.06×** |
+| `1 × 4096` | **783.9 ms** (**5225 tok/s**) | 824.1 ms (4971/s) | 856.4 ms (4783/s) | **1.05× / 1.09×** |
+
+</details>
+
 ---
 
 ## Kernels
@@ -262,6 +302,10 @@ python tests/run_pytorch_sdpa_tests.py
 
 # 5x repeated benchmarks + FP32 numerical error audit
 python benchmarks/bench_5x_suite.py --repeats 5 \
+  --cat-so build_1cat/lib1cat_sm70.so --our-so build_c/libv100_flash_attn.so
+
+# End-to-end single-GPU Qwen3-8B (FP16/INT8/INT4) & Qwen3-1.7B training benchmark
+python benchmarks/bench_e2e_llm.py --repeats 5 \
   --cat-so build_1cat/lib1cat_sm70.so --our-so build_c/libv100_flash_attn.so
 
 # Memory & shared-memory race checks
