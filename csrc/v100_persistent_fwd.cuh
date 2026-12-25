@@ -124,10 +124,10 @@ flash_attn_fwd_persistent_varlen_kernel(
             int cur_Nq = p.cu_seqlens_q[b + 1] - p.cu_seqlens_q[b];
             if (cur_Nq <= 0) continue;
             int cur_Nkv = p.N_kv;
-            if (!IS_PAGED && p.cu_seqlens_k != nullptr) {
-                cur_Nkv = p.cu_seqlens_k[b + 1] - p.cu_seqlens_k[b];
-            } else if (p.cache_seqlens != nullptr) {
+            if (p.cache_seqlens != nullptr) {
                 cur_Nkv = p.cache_seqlens[b];
+            } else if (p.cu_seqlens_k != nullptr) {
+                cur_Nkv = p.cu_seqlens_k[b + 1] - p.cu_seqlens_k[b];
             }
             int n_q_blks = (cur_Nq + BR - 1) / BR;
             for (int qb = 0; qb < n_q_blks; ++qb) {
@@ -154,10 +154,10 @@ flash_attn_fwd_persistent_varlen_kernel(
             int cur_Nq = p.cu_seqlens_q[b + 1] - p.cu_seqlens_q[b];
             if (cur_Nq <= 0) continue;
             int cur_Nkv = p.N_kv;
-            if (!IS_PAGED && p.cu_seqlens_k != nullptr) {
-                cur_Nkv = p.cu_seqlens_k[b + 1] - p.cu_seqlens_k[b];
-            } else if (p.cache_seqlens != nullptr) {
+            if (p.cache_seqlens != nullptr) {
                 cur_Nkv = p.cache_seqlens[b];
+            } else if (p.cu_seqlens_k != nullptr) {
+                cur_Nkv = p.cu_seqlens_k[b + 1] - p.cu_seqlens_k[b];
             }
             int n_q_blks = (cur_Nq + BR - 1) / BR;
             for (int qb = n_q_blks - 1; qb >= 0; --qb) {

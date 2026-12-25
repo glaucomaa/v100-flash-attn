@@ -64,6 +64,16 @@ struct FlashAttnFwdParams {
     int64_t k_stride_block;    // stride between physical pages in K_cache
     int64_t v_stride_block;    // stride between physical pages in V_cache
     const int32_t* __restrict__ cache_seqlens; // nullptr or [B]
+
+    // Optional INT8 per-token-head KV-cache scales (when non-null, K/V point to int8_t)
+    const float* __restrict__ k_scales; // [num_blocks, page_size, H_kv] FP32
+    const float* __restrict__ v_scales; // [num_blocks, page_size, H_kv] FP32
+    int64_t k_scale_stride_block;
+    int64_t k_scale_stride_n;
+    int64_t k_scale_stride_h;
+    int64_t v_scale_stride_block;
+    int64_t v_scale_stride_n;
+    int64_t v_scale_stride_h;
 };
 
 struct FlashAttnBwdParams {

@@ -170,25 +170,197 @@ __device__ __forceinline__ void load_paged_tile_g2r(
     constexpr int TOTAL_VECS = ROWS * VECS_PER_ROW;
     static_assert(TOTAL_VECS % NUM_THREADS == 0, "Incomplete cooperative tile");
     constexpr int ITERS = TOTAL_VECS / NUM_THREADS;
+
+    const bool pow2 = (page_block_size & (page_block_size - 1)) == 0;
+    const int page_shift = pow2 ? (__ffs(page_block_size) - 1) : 0;
+    const int page_mask  = page_block_size - 1;
+
+    if (pow2 && page_block_size >= ROWS) {
+        // Fast path: entire tile fits inside one physical page (e.g. D=128 BC=16 page>=16, D=64 BC=32 page>=32).
+        const int phys_blk = (row_start < max_rows) ? block_table_b[row_start >> page_shift] : 0;
+        const __half* page_base = kv_cache_head_base + (int64_t)phys_blk * kv_stride_block
+                                                     + (int64_t)(row_start & page_mask) * kv_stride_token;
+        #pragma unroll
+        for (int i = 0; i < ITERS; ++i) {
+            int idx = tid + i * NUM_THREADS;
+            int r = idx / VECS_PER_ROW;
+            int col = (idx % VECS_PER_ROW) * 8;
+            if (row_start + r < max_rows && (EXACT_D || col + 8 <= d_actual)) {
+                regs[i] = *reinterpret_cast<const float4*>(page_base + (int64_t)r * kv_stride_token + col);
+            } else if (!EXACT_D && row_start + r < max_rows && col < d_actual) {
+                const __half* ptr = page_base + (int64_t)r * kv_stride_token + col;
+                __half tmp[8] = {};
+                for (int j = 0; j < 8 && col + j < d_actual; ++j) tmp[j] = ptr[j];
+                regs[i] = *reinterpret_cast<const float4*>(tmp);
+            } else {
+                regs[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        }
+        return;
+    }
+
+    if constexpr (ROWS == 32 && NUM_THREADS >= 128) {
+        if (page_block_size == 16) {
+            // Fast path: D=64 BC=32 with page_size=16 (2 physical pages per tile, zero division).
+            const int p0 = (row_start < max_rows) ? block_table_b[row_start >> 4] : 0;
+            const int p1 = (row_start + 16 < max_rows) ? block_table_b[(row_start >> 4) + 1] : p0;
+            const __half* base0 = kv_cache_head_base + (int64_t)p0 * kv_stride_block;
+            const __half* base1 = kv_cache_head_base + (int64_t)p1 * kv_stride_block;
+            #pragma unroll
+            for (int i = 0; i < ITERS; ++i) {
+                int idx = tid + i * NUM_THREADS;
+                int r = idx / VECS_PER_ROW;
+                int col = (idx % VECS_PER_ROW) * 8;
+                const __half* bptr = (r < 16) ? base0 : base1;
+                if (row_start + r < max_rows && (EXACT_D || col + 8 <= d_actual)) {
+                    regs[i] = *reinterpret_cast<const float4*>(bptr + (int64_t)(r & 15) * kv_stride_token + col);
+                } else if (!EXACT_D && row_start + r < max_rows && col < d_actual) {
+                    const __half* ptr = bptr + (int64_t)(r & 15) * kv_stride_token + col;
+                    __half tmp[8] = {};
+                    for (int j = 0; j < 8 && col + j < d_actual; ++j) tmp[j] = ptr[j];
+                    regs[i] = *reinterpret_cast<const float4*>(tmp);
+                } else {
+                    regs[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
+            }
+            return;
+        }
+    }
+
+    // General path for arbitrary page_block_size.
+    #pragma unroll 1
+    for (int i = 0; i < ITERS; ++i) {
+        int idx = tid + i * NUM_THREADS;
+        int r = idx / VECS_PER_ROW;
+        int col = (idx % VECS_PER_ROW) * 8;
+        int g_r = row_start + r;
+        if (g_r < max_rows && (EXACT_D || col + 8 <= d_actual)) {
+            int phys_blk = pow2 ? block_table_b[g_r >> page_shift] : block_table_b[g_r / page_block_size];
+            int blk_off  = pow2 ? (g_r & page_mask) : (g_r % page_block_size);
+            const __half* ptr = kv_cache_head_base + (int64_t)phys_blk * kv_stride_block + (int64_t)blk_off * kv_stride_token + col;
+            regs[i] = *reinterpret_cast<const float4*>(ptr);
+        } else if (!EXACT_D && g_r < max_rows && col < d_actual) {
+            int phys_blk = pow2 ? block_table_b[g_r >> page_shift] : block_table_b[g_r / page_block_size];
+            int blk_off  = pow2 ? (g_r & page_mask) : (g_r % page_block_size);
+            const __half* ptr = kv_cache_head_base + (int64_t)phys_blk * kv_stride_block + (int64_t)blk_off * kv_stride_token + col;
+            __half tmp[8] = {};
+            for (int j = 0; j < 8 && col + j < d_actual; ++j) tmp[j] = ptr[j];
+            regs[i] = *reinterpret_cast<const float4*>(tmp);
+        } else {
+            regs[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+}
+
+// Unpack 4 signed int8 lanes from a packed uint32 into 4 FP32 values.
+__device__ __forceinline__ void unpack_i8x4_to_f4(
+    uint32_t v, float& f0, float& f1, float& f2, float& f3
+) {
+    f0 = static_cast<float>(static_cast<int8_t>(v & 0xFFu));
+    f1 = static_cast<float>(static_cast<int8_t>((v >> 8) & 0xFFu));
+    f2 = static_cast<float>(static_cast<int8_t>((v >> 16) & 0xFFu));
+    f3 = static_cast<float>(static_cast<int8_t>((v >> 24) & 0xFFu));
+}
+
+__device__ __forceinline__ float4 dequant_i8x8_to_f4(uint2 packed, float s) {
+    float f0, f1, f2, f3, f4, f5, f6, f7;
+    unpack_i8x4_to_f4(packed.x, f0, f1, f2, f3);
+    unpack_i8x4_to_f4(packed.y, f4, f5, f6, f7);
+    uint4 out_h;
+    out_h.x = pack_f32_to_h2(f0 * s, f1 * s);
+    out_h.y = pack_f32_to_h2(f2 * s, f3 * s);
+    out_h.z = pack_f32_to_h2(f4 * s, f5 * s);
+    out_h.w = pack_f32_to_h2(f6 * s, f7 * s);
+    return *reinterpret_cast<const float4*>(&out_h);
+}
+
+// Paged INT8 per-token-head KV-cache Global -> Register (dequantized to FP16 float4 on load).
+template <int ROWS, int D_PAD, int NUM_THREADS>
+__device__ __forceinline__ void load_paged_int8_tile_g2r(
+    float4 regs[(ROWS * (D_PAD / 8)) / NUM_THREADS],
+    const int8_t* __restrict__ kv_cache_head_base,  // K_cache + h_kv * k_stride_h
+    const float* __restrict__ scale_head_base,      // k_scales + h_kv * k_scale_stride_h
+    const int32_t* __restrict__ block_table_b,      // block_table[b]
+    int page_block_size,
+    int64_t kv_stride_block,
+    int64_t kv_stride_token,
+    int64_t scale_stride_block,
+    int64_t scale_stride_token,
+    int row_start,
+    int max_rows,
+    int tid
+) {
+    constexpr int VECS_PER_ROW = D_PAD / 8;
+    constexpr int TOTAL_VECS = ROWS * VECS_PER_ROW;
+    static_assert(TOTAL_VECS % NUM_THREADS == 0, "Incomplete cooperative tile");
+    constexpr int ITERS = TOTAL_VECS / NUM_THREADS;
+
+    const bool pow2 = (page_block_size & (page_block_size - 1)) == 0;
+    const int page_shift = pow2 ? (__ffs(page_block_size) - 1) : 0;
+    const int page_mask  = page_block_size - 1;
+
+    if (pow2 && page_block_size >= ROWS) {
+        const int phys_blk = (row_start < max_rows) ? block_table_b[row_start >> page_shift] : 0;
+        const int row_off = row_start & page_mask;
+        const int8_t* kv_base = kv_cache_head_base + (int64_t)phys_blk * kv_stride_block + (int64_t)row_off * kv_stride_token;
+        const float*  sc_base = scale_head_base + (int64_t)phys_blk * scale_stride_block + (int64_t)row_off * scale_stride_token;
+        #pragma unroll
+        for (int i = 0; i < ITERS; ++i) {
+            int idx = tid + i * NUM_THREADS;
+            int r = idx / VECS_PER_ROW;
+            int col = (idx % VECS_PER_ROW) * 8;
+            if (row_start + r < max_rows) {
+                uint2 packed = *reinterpret_cast<const uint2*>(kv_base + (int64_t)r * kv_stride_token + col);
+                float s = sc_base[(int64_t)r * scale_stride_token];
+                regs[i] = dequant_i8x8_to_f4(packed, s);
+            } else {
+                regs[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        }
+        return;
+    }
+
+    if constexpr (ROWS == 32 && NUM_THREADS >= 128) {
+        if (page_block_size == 16) {
+            const int p0 = (row_start < max_rows) ? block_table_b[row_start >> 4] : 0;
+            const int p1 = (row_start + 16 < max_rows) ? block_table_b[(row_start >> 4) + 1] : p0;
+            const int8_t* kv0 = kv_cache_head_base + (int64_t)p0 * kv_stride_block;
+            const int8_t* kv1 = kv_cache_head_base + (int64_t)p1 * kv_stride_block;
+            const float*  sc0 = scale_head_base + (int64_t)p0 * scale_stride_block;
+            const float*  sc1 = scale_head_base + (int64_t)p1 * scale_stride_block;
+            #pragma unroll
+            for (int i = 0; i < ITERS; ++i) {
+                int idx = tid + i * NUM_THREADS;
+                int r = idx / VECS_PER_ROW;
+                int col = (idx % VECS_PER_ROW) * 8;
+                if (row_start + r < max_rows) {
+                    const int8_t* kvb = (r < 16) ? kv0 : kv1;
+                    const float*  scb = (r < 16) ? sc0 : sc1;
+                    int off = r & 15;
+                    uint2 packed = *reinterpret_cast<const uint2*>(kvb + (int64_t)off * kv_stride_token + col);
+                    float s = scb[(int64_t)off * scale_stride_token];
+                    regs[i] = dequant_i8x8_to_f4(packed, s);
+                } else {
+                    regs[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
+            }
+            return;
+        }
+    }
+
     #pragma unroll
     for (int i = 0; i < ITERS; ++i) {
         int idx = tid + i * NUM_THREADS;
         int r = idx / VECS_PER_ROW;
-        int c8 = idx % VECS_PER_ROW;
+        int col = (idx % VECS_PER_ROW) * 8;
         int g_r = row_start + r;
-        int col = c8 * 8;
-        if (g_r < max_rows && (EXACT_D || col + 8 <= d_actual)) {
-            int phys_blk = block_table_b[g_r / page_block_size];
-            int blk_off  = g_r % page_block_size;
-            const __half* ptr = kv_cache_head_base + (int64_t)phys_blk * kv_stride_block + (int64_t)blk_off * kv_stride_token + col;
-            regs[i] = *reinterpret_cast<const float4*>(ptr);
-        } else if (!EXACT_D && g_r < max_rows && col < d_actual) {
-            int phys_blk = block_table_b[g_r / page_block_size];
-            int blk_off  = g_r % page_block_size;
-            const __half* src = kv_cache_head_base + (int64_t)phys_blk * kv_stride_block + (int64_t)blk_off * kv_stride_token + col;
-            __half tmp[8] = {};
-            for (int j = 0; j < 8 && col + j < d_actual; ++j) tmp[j] = src[j];
-            regs[i] = *reinterpret_cast<const float4*>(tmp);
+        if (g_r < max_rows) {
+            int phys_blk = pow2 ? block_table_b[g_r >> page_shift] : block_table_b[g_r / page_block_size];
+            int blk_off  = pow2 ? (g_r & page_mask) : (g_r % page_block_size);
+            const int8_t* ptr = kv_cache_head_base + (int64_t)phys_blk * kv_stride_block + (int64_t)blk_off * kv_stride_token + col;
+            uint2 packed = *reinterpret_cast<const uint2*>(ptr);
+            float s = scale_head_base[(int64_t)phys_blk * scale_stride_block + (int64_t)blk_off * scale_stride_token];
+            regs[i] = dequant_i8x8_to_f4(packed, s);
         } else {
             regs[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }

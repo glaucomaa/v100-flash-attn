@@ -3,7 +3,7 @@
 FP16 FlashAttention, FlashDecoding, and deterministic backward for **Tesla V100 (`sm_70`)** built on raw `HMMA.884` (`mma.sync.aligned.m8n8k4`) PTX.
 
 - Interfaces: PyTorch SDPA (`BHSD`), FlashAttention (`BSHD` / `THD` varlen / paged KV-cache), xFormers (`BMHK`), and a standalone **C ABI** (`libv100_flash_attn.so`, links only `libcudart`).
-- **0 register spills** across all 336 compiled `sm_70` specializations (`ptxas -v -warn-spills`).
+- **0 register spills** across all 332 compiled `sm_70` specializations (`ptxas -v -warn-spills`).
 - Verified on V100-SXM3-32GB (CUDA 12.8 / PyTorch 2.10): **2718/2718** official PyTorch CUDA SDPA tests, **0** `compute-sanitizer` errors/hazards.
 
 ---
@@ -173,7 +173,7 @@ Measured against upstream [`llama.cpp`](https://github.com/ggml-org/llama.cpp) `
 | Standalone C ABI Decode Plan (`test_decode_plan.py`) | **12/12 PASS** | Dual streams, CUDA Graph replay, guard bytes, invalid-arg rejection |
 | Core drop-in, I/O parity, varlen, paged KV, full suite | **ALL PASS** | `test_optimized_paths`, `test_dropin_apis`, `test_full_suite`, `check_io_parity` |
 | Resource + speed gates vs CUTLASS, `ai-bond`, xFormers | **167/167 PASS** | `49/49` binary + `24/24` xFormers + `14/14` training + `80/80` sweeps |
-| `ptxas` (`sm_70`) | **336/336 spill-free** | `0` bytes spill stores, `0` bytes spill loads |
+| `ptxas` (`sm_70`) | **332/332 spill-free** | `0` bytes spill stores, `0` bytes spill loads |
 | `compute-sanitizer` (`memcheck` & `racecheck`) | **0 errors / 0 hazards** | Forward, backward, paged decode, and Decode Plan |
 
 </details>
@@ -251,13 +251,42 @@ Both persistent megakernels use zero-memset monotonic generation counters and L2
 
 </details>
 
+<details>
+<summary><b>10. Paged Varlen KV &amp; Native INT8 per-token-head KV-Cache (5×, ms)</b></summary>
+
+Compile-time specialized `IS_PAGED` and `IS_INT8_KV` paths with **0 register spills**, **0 `compute-sanitizer` errors/hazards**, CUDA Graph capture/replay, and `torch.compile(fullgraph=True)` via `torch.library.custom_op` (`benchmarks/bench_paged_varlen_int8_kv.py`, `page_size=16`).
+
+**Paged Varlen (`block_table`, `seqused_k`) vs Contiguous Varlen &amp; Manual Gather (`5×`, ms):**
+
+| Workload | Contiguous | Gather + Contig | Paged Varlen | vs Contig | vs Gather |
+|---|---:|---:|---:|---:|---:|
+| `Emb B=32 N=512 H=16/8 D=128 C=0` | 1.570 | 1.599 | **1.638** | 0.96× | 0.98× |
+| `Pref B=8 N=1024 H=32/8 D=128 C=1` | 1.565 | 1.627 | **1.686** | 0.93× | 0.97× |
+| `Chunk B=16 q=128 kv=2048 D=128 C=1` | 1.498 | 1.763 | **1.565** | 0.96× | **1.13×** |
+| `Chunk B=16 q=128 kv=1500 D=64 C=0` | 0.318 | 0.610 | **0.463** | 0.69× | **1.32×** |
+
+**Native `int8_per_token_head` KV-Cache Decode &amp; Paged Varlen (`5×`, ms):**
+
+| Workload | Dequant + FP16 | FP16 KV | Native INT8 KV | vs FP16 | vs Dequant |
+|---|---:|---:|---:|---:|---:|
+| Decode `B=32 H=20/20 D=64 kv=1500` | 3.137 | 0.311 | **0.201** | **1.55×** | **15.63×** |
+| Decode `B=16 H=20/20 D=64 kv=1500` | 1.599 | 0.182 | **0.121** | **1.51×** | **13.24×** |
+| Decode `B=32 H=20/20 D=64 kv=512` | 1.100 | 0.132 | **0.096** | **1.37×** | **11.43×** |
+| Decode `B=16 H=32/8 D=128 kv=2048` | 1.732 | 0.179 | **0.312** | 0.57× | **5.54×** |
+| Decode `B=4 H=32/8 D=128 kv=4096` | 0.889 | 0.113 | **0.179** | 0.63× | **4.96×** |
+| Decode `B=1 H=32/8 D=128 kv=8192` | 0.467 | 0.077 | **0.092** | 0.83× | **5.07×** |
+| Varlen `B=16 q=128 kv=1500 D=64 C=0` | 1.834 | 0.422 | **0.610** | 0.69× | **3.01×** |
+| Varlen `B=16 q=128 kv=2048 D=128 C=1` | 3.056 | 1.589 | **2.296** | 0.69× | **1.33×** |
+
+</details>
+
 ---
 
 ## Kernels
 
-- **Forward** ([csrc/v100_flash_attn_fwd.cuh](csrc/v100_flash_attn_fwd.cuh), [csrc/v100_persistent_fwd.cuh](csrc/v100_persistent_fwd.cuh)): 2×2 quad-pair `HMMA.884`, `S/P` stays in registers (no SMEM round-trip), XOR-swizzled `K`, optional paired `V` loads, plus a 1-launch persistent varlen/mixed-batch scheduler (16-bucket longest-KV-first queue in L2). Supports `D ∈ {32, 64, 72..120, 128, 256}`, GQA/MQA, varlen, sliding window, softcap, ALiBi, Philox dropout.
+- **Forward** ([csrc/v100_flash_attn_fwd.cuh](csrc/v100_flash_attn_fwd.cuh), [csrc/v100_persistent_fwd.cuh](csrc/v100_persistent_fwd.cuh)): 2×2 quad-pair `HMMA.884`, `S/P` stays in registers (no SMEM round-trip), XOR-swizzled `K`, optional paired `V` loads, tile-level paged KV lookup (`block_table` + `seqused_k` + optional `int8_per_token_head` KV for `D ∈ {64, 128}`), plus a 1-launch persistent varlen/mixed-batch scheduler (16-bucket longest-KV-first queue in L2). Supports `D ∈ {32, 64, 72..120, 128, 256}`, GQA/MQA, varlen, sliding window, softcap, ALiBi, Philox dropout.
 - **Backward** ([csrc/v100_dense_bwd.cuh](csrc/v100_dense_bwd.cuh), [csrc/v100_persistent_bwd.cuh](csrc/v100_persistent_bwd.cuh), [csrc/v100_flash_attn_bwd.cuh](csrc/v100_flash_attn_bwd.cuh)): deterministic zero-atomic `HMMA.884` with fused `Delta` in `dQ`, warp-paired `dK/dV` for `D ≥ 128`, C++ autograd fast path, and a 1-launch persistent work-stealing backward megakernel (`Delta + dQ + dK/dV` overlapped via per-head L2 readiness counters).
-- **Decode** ([csrc/v100_flash_decoding_hmma.cuh](csrc/v100_flash_decoding_hmma.cuh), [csrc/v100_flash_decoding.cuh](csrc/v100_flash_decoding.cuh)): 4-warp `HMMA.884` paged GQA (`G ∈ {4, 8}`, `D ∈ {128, 256}`), single-launch Split-K with last-CTA reduction, dedicated 8-KV-head `D=256` specialization, plus sub-warp 128-bit LDG fallback for contiguous/irregular/windowed/fused-append cases.
+- **Decode** ([csrc/v100_flash_decoding_hmma.cuh](csrc/v100_flash_decoding_hmma.cuh), [csrc/v100_flash_decoding.cuh](csrc/v100_flash_decoding.cuh)): 4-warp `HMMA.884` paged GQA (`G ∈ {4, 8}`, `D ∈ {128, 256}`), single-launch Split-K with last-CTA reduction, dedicated 8-KV-head `D=256` specialization, plus sub-warp 128-bit LDG fallback (contiguous/irregular/windowed/fused-append) and native `int8_per_token_head` KV decode with FP32 scale folding (`D ∈ {64, 128}`, compact `PackedFwdArgsInt8` for CUDA Graphs).
 
 ---
 
@@ -299,8 +328,17 @@ with vfa.use_v100_flash_attention():
 # 2. FlashAttention-2/3 API (BSHD, fwd + deterministic bwd)
 out = vfa.flash_attn_func(q, k, v, causal=True)
 
-# 3. Contiguous / Paged KV-cache decode (BSHD)
-out = vfa.flash_attn_with_kvcache(q, k_cache, v_cache, cache_seqlens=seqlens, block_table=bt, causal=True)
+# 3. Contiguous / Paged KV-cache decode (FP16 or INT8 per-token-head KV, BSHD)
+out = vfa.flash_attn_with_kvcache(
+    q, k_cache, v_cache, cache_seqlens=seqlens, block_table=bt, causal=True,
+    k_scale=k_scale, v_scale=v_scale,  # optional FP32 [num_blocks, block_size, H_kv] for int8 KV
+)
+
+# 4. Paged varlen / chunked prefill (THD Q + 4D paged FP16 or INT8 KV)
+out = vfa.flash_attn_varlen_func(
+    q, k_cache, v_cache, cu_seqlens_q, None, max_q, max_k,
+    causal=True, block_table=bt, seqused_k=seqlens, k_scale=k_scale, v_scale=v_scale,
+)
 ```
 
 ### Zero-PyTorch C ABI + CUDA Graph Decode Plan
@@ -331,6 +369,7 @@ python tests/test_decode_plan.py build_c/libv100_flash_attn.so
 python tests/test_optimized_paths.py
 python tests/test_dropin_apis.py
 python tests/test_full_suite.py
+python tests/test_paged_varlen_int8_kv.py
 python tests/check_io_parity.py
 
 # Official PyTorch CUDA SDPA suite (2718 executed, 0 failures)
@@ -340,8 +379,9 @@ python tests/run_pytorch_sdpa_tests.py
 python benchmarks/bench_5x_suite.py --repeats 5 \
   --cat-so build_1cat/lib1cat_sm70.so --our-so build_c/libv100_flash_attn.so
 
-# Persistent FA megakernels A/B benchmark (varlen/mixed fwd + 1-launch bwd)
+# Persistent FA megakernels & paged varlen / INT8 KV benchmarks
 python benchmarks/bench_persistent_megakernels.py --repeats 5
+python benchmarks/bench_paged_varlen_int8_kv.py --repeats 5
 
 # End-to-end single-GPU Qwen3-8B (FP16/INT8/INT4) & Qwen3-1.7B training benchmark
 python benchmarks/bench_e2e_llm.py --repeats 5 \

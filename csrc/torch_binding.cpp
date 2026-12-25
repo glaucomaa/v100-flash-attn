@@ -240,13 +240,53 @@ std::tuple<torch::Tensor, torch::Tensor> v100_fwd(
     return {out, lse};
 }
 
-// Varlen forward: Q [total_q, H_q, D], K/V [total_k, H_kv, D].
+static inline torch::Tensor ensure_i32_contig(const torch::Tensor& t) {
+    if (t.scalar_type() == torch::kInt32 && t.is_contiguous()) return t;
+    return t.to(torch::kInt32).contiguous();
+}
+
+static inline void bind_int8_kv_scales(
+    v100_fa::FlashAttnFwdParams& p,
+    const torch::Tensor& q,
+    const torch::Tensor& k_cache,
+    const torch::Tensor& v_cache,
+    const c10::optional<torch::Tensor>& k_scale_,
+    const c10::optional<torch::Tensor>& v_scale_
+) {
+    TORCH_CHECK(v_cache.scalar_type() == torch::kInt8, "v_cache must be int8 when k_cache is int8");
+    TORCH_CHECK(p.block_table != nullptr, "INT8 per-token-head KV-cache requires block_table");
+    TORCH_CHECK(p.D == 64 || p.D == 128, "INT8 KV-cache supports head_dim 64 or 128, got ", p.D);
+    TORCH_CHECK(k_scale_.has_value() && k_scale_->defined() && v_scale_.has_value() && v_scale_->defined(),
+                "k_scale and v_scale are required for INT8 KV-cache");
+    const auto& ks = *k_scale_;
+    const auto& vs = *v_scale_;
+    TORCH_CHECK(ks.is_cuda() && vs.is_cuda() && ks.device() == q.device() && vs.device() == q.device(),
+                "k_scale and v_scale must be on the same CUDA device as q");
+    TORCH_CHECK(ks.scalar_type() == torch::kFloat32 && vs.scalar_type() == torch::kFloat32,
+                "k_scale and v_scale must be float32");
+    TORCH_CHECK(ks.dim() == 3 && vs.dim() == 3 &&
+                ks.size(0) == k_cache.size(0) && ks.size(1) == k_cache.size(1) && ks.size(2) == k_cache.size(2) &&
+                vs.sizes() == ks.sizes(),
+                "k_scale and v_scale must have shape [num_blocks, block_size, num_kv_heads]");
+    p.K = reinterpret_cast<const __half*>(k_cache.data_ptr<int8_t>());
+    p.V = reinterpret_cast<const __half*>(v_cache.data_ptr<int8_t>());
+    p.k_scales = ks.data_ptr<float>();
+    p.v_scales = vs.data_ptr<float>();
+    p.k_scale_stride_block = ks.stride(0);
+    p.k_scale_stride_n     = ks.stride(1);
+    p.k_scale_stride_h     = ks.stride(2);
+    p.v_scale_stride_block = vs.stride(0);
+    p.v_scale_stride_n     = vs.stride(1);
+    p.v_scale_stride_h     = vs.stride(2);
+}
+
+// Varlen forward: Q [total_q, H_q, D], K/V contiguous [total_k, H_kv, D] or paged [num_blocks, block_size, H_kv, D].
 std::tuple<torch::Tensor, torch::Tensor> v100_varlen_fwd(
     const torch::Tensor& q,
     const torch::Tensor& k,
     const torch::Tensor& v,
     const torch::Tensor& cu_seqlens_q,
-    const torch::Tensor& cu_seqlens_k,
+    c10::optional<torch::Tensor> cu_seqlens_k_,
     int max_seqlen_q,
     int max_seqlen_k,
     double softmax_scale,
@@ -258,35 +298,93 @@ std::tuple<torch::Tensor, torch::Tensor> v100_varlen_fwd(
     double dropout_p,
     int64_t philox_seed,
     int64_t philox_offset,
-    bool return_lse
+    bool return_lse,
+    c10::optional<torch::Tensor> block_table_ = c10::nullopt,
+    c10::optional<torch::Tensor> seqused_k_ = c10::nullopt,
+    c10::optional<torch::Tensor> k_scale_ = c10::nullopt,
+    c10::optional<torch::Tensor> v_scale_ = c10::nullopt
 ) {
-    TORCH_CHECK(q.dim() == 3 && k.dim() == 3 && v.dim() == 3, "Varlen expects 3D [total, H, D]");
-    TORCH_CHECK(q.stride(2) == 1 && k.stride(2) == 1 && v.stride(2) == 1, "Last dim must be contiguous");
+    const bool is_paged = block_table_.has_value() && block_table_->defined();
+    TORCH_CHECK(q.dim() == 3 && q.stride(2) == 1 && q.is_cuda() && q.scalar_type() == torch::kHalf,
+                "Varlen Q expects CUDA FP16 3D [total_q, H_q, D] with contiguous last dim");
     const c10::cuda::CUDAGuard device_guard(q.device());
 
-    auto cu_q = cu_seqlens_q.to(torch::kInt32).contiguous();
-    auto cu_k = cu_seqlens_k.to(torch::kInt32).contiguous();
+    torch::Tensor cu_q = ensure_i32_contig(cu_seqlens_q);
+    TORCH_CHECK(cu_q.is_cuda() && cu_q.device() == q.device() && cu_q.dim() == 1 && cu_q.size(0) >= 2,
+                "Invalid cu_seqlens_q");
     int B = cu_q.size(0) - 1;
-    int H_q = q.size(1), D = q.size(2), H_kv = k.size(1);
-    TORCH_CHECK(H_kv > 0 && H_q % H_kv == 0 && k.sizes() == v.sizes() && k.size(2) == D,
-                "Invalid varlen KV shapes");
+    int H_q = q.size(1), D = q.size(2);
     TORCH_CHECK(is_supported_dim(D), "Unsupported head_dim: ", D);
 
     torch::Tensor out = torch::empty_like(q);
     v100_fa::FlashAttnFwdParams p{};
     p.Q = reinterpret_cast<const __half*>(q.data_ptr<at::Half>());
-    p.K = reinterpret_cast<const __half*>(k.data_ptr<at::Half>());
-    p.V = reinterpret_cast<const __half*>(v.data_ptr<at::Half>());
     p.O = reinterpret_cast<__half*>(out.data_ptr<at::Half>());
-    p.B = B; p.H_q = H_q; p.H_kv = H_kv; p.N_q = max_seqlen_q; p.N_kv = max_seqlen_k; p.D = D;
+    p.B = B; p.H_q = H_q; p.N_q = max_seqlen_q; p.N_kv = max_seqlen_k; p.D = D;
     p.q_stride_n = q.stride(0); p.q_stride_h = q.stride(1);
-    p.k_stride_n = k.stride(0); p.k_stride_h = k.stride(1);
-    p.v_stride_n = v.stride(0); p.v_stride_h = v.stride(1);
     p.o_stride_n = out.stride(0); p.o_stride_h = out.stride(1);
     p.cu_seqlens_q = cu_q.data_ptr<int32_t>();
-    p.cu_seqlens_k = cu_k.data_ptr<int32_t>();
     p.total_q = (int)q.size(0);
-    p.total_k = (int)k.size(0);
+
+    torch::Tensor cu_k, bt_c, sk_c;
+    if (is_paged) {
+        TORCH_CHECK(k.dim() == 4 && v.dim() == 4 && k.sizes() == v.sizes() &&
+                    k.is_cuda() && v.is_cuda() && k.device() == q.device() && v.device() == q.device() &&
+                    k.stride(3) == 1 && v.stride(3) == 1 && k.size(3) == D && k.size(1) > 0,
+                    "Paged varlen K/V expect 4D [num_blocks, block_size, H_kv, D] with contiguous last dim");
+        int H_kv = k.size(2);
+        TORCH_CHECK(H_kv > 0 && H_q % H_kv == 0, "Invalid varlen KV heads");
+        p.H_kv = H_kv;
+
+        bt_c = ensure_i32_contig(*block_table_);
+        TORCH_CHECK(bt_c.is_cuda() && bt_c.device() == q.device() && bt_c.dim() == 2 &&
+                    bt_c.size(0) >= B && bt_c.size(1) > 0, "Invalid block_table");
+        p.block_table = bt_c.data_ptr<int32_t>();
+        p.block_table_stride_b = bt_c.stride(0);
+        p.page_block_size = k.size(1);
+        p.k_stride_block = k.stride(0); p.k_stride_n = k.stride(1); p.k_stride_h = k.stride(2);
+        p.v_stride_block = v.stride(0); p.v_stride_n = v.stride(1); p.v_stride_h = v.stride(2);
+        p.total_k = 0;
+
+        bool has_seqused = seqused_k_.has_value() && seqused_k_->defined();
+        bool has_cu_k    = cu_seqlens_k_.has_value() && cu_seqlens_k_->defined();
+        TORCH_CHECK(has_seqused || has_cu_k, "Paged varlen requires seqused_k or cu_seqlens_k");
+        if (has_seqused) {
+            sk_c = ensure_i32_contig(*seqused_k_);
+            TORCH_CHECK(sk_c.is_cuda() && sk_c.device() == q.device() && sk_c.numel() >= B, "Invalid seqused_k");
+            p.cache_seqlens = sk_c.data_ptr<int32_t>();
+        }
+        if (has_cu_k) {
+            cu_k = ensure_i32_contig(*cu_seqlens_k_);
+            TORCH_CHECK(cu_k.is_cuda() && cu_k.device() == q.device() && cu_k.size(0) >= B + 1, "Invalid cu_seqlens_k");
+            p.cu_seqlens_k = cu_k.data_ptr<int32_t>();
+        }
+        if (k.scalar_type() == torch::kInt8) {
+            bind_int8_kv_scales(p, q, k, v, k_scale_, v_scale_);
+        } else {
+            TORCH_CHECK(k.scalar_type() == torch::kHalf && v.scalar_type() == torch::kHalf,
+                        "Paged varlen K/V must be float16 or int8");
+            p.K = reinterpret_cast<const __half*>(k.data_ptr<at::Half>());
+            p.V = reinterpret_cast<const __half*>(v.data_ptr<at::Half>());
+        }
+    } else {
+        TORCH_CHECK(k.dim() == 3 && v.dim() == 3 && k.stride(2) == 1 && v.stride(2) == 1 &&
+                    k.is_cuda() && v.is_cuda() && k.device() == q.device() && v.device() == q.device() &&
+                    k.scalar_type() == torch::kHalf && v.scalar_type() == torch::kHalf,
+                    "Contiguous varlen expects CUDA FP16 3D [total, H, D]");
+        TORCH_CHECK(cu_seqlens_k_.has_value() && cu_seqlens_k_->defined(), "cu_seqlens_k required");
+        cu_k = ensure_i32_contig(*cu_seqlens_k_);
+        int H_kv = k.size(1);
+        TORCH_CHECK(H_kv > 0 && H_q % H_kv == 0 && k.sizes() == v.sizes() && k.size(2) == D,
+                    "Invalid varlen KV shapes");
+        p.H_kv = H_kv;
+        p.K = reinterpret_cast<const __half*>(k.data_ptr<at::Half>());
+        p.V = reinterpret_cast<const __half*>(v.data_ptr<at::Half>());
+        p.k_stride_n = k.stride(0); p.k_stride_h = k.stride(1);
+        p.v_stride_n = v.stride(0); p.v_stride_h = v.stride(1);
+        p.cu_seqlens_k = cu_k.data_ptr<int32_t>();
+        p.total_k = (int)k.size(0);
+    }
 
     torch::Tensor lse;
     if (return_lse) {
@@ -338,14 +436,17 @@ std::tuple<torch::Tensor, torch::Tensor> v100_kvcache_append_fwd(
     c10::optional<torch::Tensor> alibi_slopes_,
     bool return_lse,
     int num_splits_override,
-    c10::optional<torch::Tensor> k, c10::optional<torch::Tensor> v
+    c10::optional<torch::Tensor> k, c10::optional<torch::Tensor> v,
+    c10::optional<torch::Tensor> k_scale_ = c10::nullopt,
+    c10::optional<torch::Tensor> v_scale_ = c10::nullopt
 ) {
     TORCH_CHECK(q.dim() == 4 && k_cache.dim() == 4 && v_cache.dim() == 4, "4D tensors required");
     const c10::cuda::CUDAGuard device_guard(q.device());
 
     int B = q.size(0), N_q = q.size(1), H_q = q.size(2), D = q.size(3);
     int H_kv = k_cache.size(2);
-    TORCH_CHECK(q.is_cuda() && q.device() == k_cache.device() && q.device() == v_cache.device() &&
+    TORCH_CHECK(q.is_cuda() && q.scalar_type() == torch::kHalf &&
+                q.device() == k_cache.device() && q.device() == v_cache.device() &&
                 k_cache.sizes() == v_cache.sizes() && k_cache.size(3) == D &&
                 H_kv > 0 && H_q > 0 && H_q % H_kv == 0 && B > 0 && N_q > 0 &&
                 q.stride(3) == 1 && k_cache.stride(3) == 1 && v_cache.stride(3) == 1,
@@ -355,8 +456,6 @@ std::tuple<torch::Tensor, torch::Tensor> v100_kvcache_append_fwd(
     torch::Tensor out = torch::empty_like(q);
     v100_fa::FlashAttnFwdParams p{};
     p.Q = reinterpret_cast<const __half*>(q.data_ptr<at::Half>());
-    p.K = reinterpret_cast<const __half*>(k_cache.data_ptr<at::Half>());
-    p.V = reinterpret_cast<const __half*>(v_cache.data_ptr<at::Half>());
     p.O = reinterpret_cast<__half*>(out.data_ptr<at::Half>());
     p.B = B; p.H_q = H_q; p.H_kv = H_kv; p.N_q = N_q; p.D = D;
     p.q_stride_b = q.stride(0); p.q_stride_n = q.stride(1); p.q_stride_h = q.stride(2);
@@ -366,10 +465,10 @@ std::tuple<torch::Tensor, torch::Tensor> v100_kvcache_append_fwd(
     bool is_paged = block_table_.has_value() && block_table_->defined();
     if (is_paged) {
         TORCH_CHECK(block_table_->device() == q.device() && block_table_->dim() == 2 &&
-                    block_table_->size(0) == B && block_table_->size(1) > 0 &&
+                    block_table_->size(0) >= B && block_table_->size(1) > 0 &&
                     k_cache.size(1) > 0 && k_cache.size(1) <= INT_MAX / block_table_->size(1),
                     "Invalid block_table dimensions");
-        bt_c = block_table_->to(torch::kInt32).contiguous();
+        bt_c = ensure_i32_contig(*block_table_);
         p.block_table = bt_c.data_ptr<int32_t>();
         p.block_table_stride_b = bt_c.stride(0);
         p.page_block_size = k_cache.size(1);
@@ -383,10 +482,20 @@ std::tuple<torch::Tensor, torch::Tensor> v100_kvcache_append_fwd(
         p.N_kv = k_cache.size(1);
     }
 
+    if (k_cache.scalar_type() == torch::kInt8) {
+        TORCH_CHECK(!k.has_value() && !v.has_value(), "In-place append not supported for INT8 KV-cache");
+        bind_int8_kv_scales(p, q, k_cache, v_cache, k_scale_, v_scale_);
+    } else {
+        TORCH_CHECK(k_cache.scalar_type() == torch::kHalf && v_cache.scalar_type() == torch::kHalf,
+                    "KV-cache must be float16 or int8");
+        p.K = reinterpret_cast<const __half*>(k_cache.data_ptr<at::Half>());
+        p.V = reinterpret_cast<const __half*>(v_cache.data_ptr<at::Half>());
+    }
+
     if (cache_seqlens_.has_value() && cache_seqlens_->defined()) {
-        TORCH_CHECK(cache_seqlens_->device() == q.device() && cache_seqlens_->numel() == B,
+        TORCH_CHECK(cache_seqlens_->device() == q.device() && cache_seqlens_->numel() >= B,
                     "Invalid cache_seqlens");
-        csl_c = cache_seqlens_->to(torch::kInt32).contiguous();
+        csl_c = ensure_i32_contig(*cache_seqlens_);
         p.cache_seqlens = csl_c.data_ptr<int32_t>();
     }
 
@@ -467,11 +576,13 @@ std::tuple<torch::Tensor, torch::Tensor> v100_kvcache_fwd(
     double softcap,
     c10::optional<torch::Tensor> alibi_slopes_,
     bool return_lse,
-    int num_splits_override
+    int num_splits_override,
+    c10::optional<torch::Tensor> k_scale_ = c10::nullopt,
+    c10::optional<torch::Tensor> v_scale_ = c10::nullopt
 ) {
     return v100_kvcache_append_fwd(q,k_cache,v_cache,cache_seqlens_,block_table_,softmax_scale,
         is_causal,window_size_left,window_size_right,softcap,alibi_slopes_,return_lse,
-        num_splits_override,c10::nullopt,c10::nullopt);
+        num_splits_override,c10::nullopt,c10::nullopt,k_scale_,v_scale_);
 }
 
 // Dense backward (BHSD or BSHD).
@@ -686,11 +797,39 @@ static torch::Tensor dense_train(const torch::Tensor& q, const torch::Tensor& k,
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("dense_train", &dense_train, pybind11::call_guard<pybind11::gil_scoped_release>());
-    m.def("kvcache_append_fwd", &v100_kvcache_append_fwd);
+    m.def("kvcache_append_fwd", &v100_kvcache_append_fwd,
+          pybind11::arg("q"), pybind11::arg("k_cache"), pybind11::arg("v_cache"),
+          pybind11::arg("cache_seqlens"), pybind11::arg("block_table"),
+          pybind11::arg("softmax_scale"), pybind11::arg("is_causal"),
+          pybind11::arg("window_size_left"), pybind11::arg("window_size_right"),
+          pybind11::arg("softcap"), pybind11::arg("alibi_slopes"),
+          pybind11::arg("return_lse"), pybind11::arg("num_splits_override"),
+          pybind11::arg("k") = c10::nullopt, pybind11::arg("v") = c10::nullopt,
+          pybind11::arg("k_scale") = c10::nullopt, pybind11::arg("v_scale") = c10::nullopt);
     m.def("append_kv", &append_kv);
     m.def("fwd",         &v100_fwd,         "V100 SM_70 FlashAttention-2/3 forward (+ FlashDecoding)");
-    m.def("varlen_fwd",  &v100_varlen_fwd,  "V100 SM_70 FlashAttention-2/3 varlen forward");
-    m.def("kvcache_fwd", &v100_kvcache_fwd, "V100 SM_70 FlashAttention-2/3 KV-cache / Paged forward");
+    m.def("varlen_fwd",  &v100_varlen_fwd,  "V100 SM_70 FlashAttention-2/3 varlen forward",
+          pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("v"),
+          pybind11::arg("cu_seqlens_q"), pybind11::arg("cu_seqlens_k"),
+          pybind11::arg("max_seqlen_q"), pybind11::arg("max_seqlen_k"),
+          pybind11::arg("softmax_scale"), pybind11::arg("is_causal"),
+          pybind11::arg("window_size_left"), pybind11::arg("window_size_right"),
+          pybind11::arg("softcap"), pybind11::arg("alibi_slopes"),
+          pybind11::arg("dropout_p"), pybind11::arg("philox_seed"),
+          pybind11::arg("philox_offset"), pybind11::arg("return_lse"),
+          pybind11::arg("block_table") = c10::nullopt,
+          pybind11::arg("seqused_k") = c10::nullopt,
+          pybind11::arg("k_scale") = c10::nullopt,
+          pybind11::arg("v_scale") = c10::nullopt);
+    m.def("kvcache_fwd", &v100_kvcache_fwd, "V100 SM_70 FlashAttention-2/3 KV-cache / Paged forward",
+          pybind11::arg("q"), pybind11::arg("k_cache"), pybind11::arg("v_cache"),
+          pybind11::arg("cache_seqlens"), pybind11::arg("block_table"),
+          pybind11::arg("softmax_scale"), pybind11::arg("is_causal"),
+          pybind11::arg("window_size_left"), pybind11::arg("window_size_right"),
+          pybind11::arg("softcap"), pybind11::arg("alibi_slopes"),
+          pybind11::arg("return_lse"), pybind11::arg("num_splits_override"),
+          pybind11::arg("k_scale") = c10::nullopt,
+          pybind11::arg("v_scale") = c10::nullopt);
     m.def("bwd_fused",   &v100_bwd<true>);
     m.def("bwd",         &v100_bwd<false>,         "V100 SM_70 FlashAttention-2/3 backward");
     m.def("varlen_bwd",  &v100_varlen_bwd,  "V100 SM_70 FlashAttention-2/3 varlen backward");

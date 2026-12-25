@@ -362,13 +362,106 @@ def flash_attn_func(
     return out.transpose(1, 2).contiguous()
 
 
-# Varlen ragged-batching drop-in (THD).
+# torch.compile custom_op wrappers for inference varlen & KV-cache paths.
+if hasattr(torch.library, "custom_op"):
+    @torch.library.custom_op("v100_flash_attn::varlen_fwd", mutates_args=())
+    def _varlen_fwd_op(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: Optional[torch.Tensor],
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+        softmax_scale: float,
+        is_causal: bool,
+        window_size_left: int,
+        window_size_right: int,
+        softcap: float,
+        alibi_slopes: Optional[torch.Tensor],
+        dropout_p: float,
+        philox_seed: int,
+        philox_offset: int,
+        return_lse: bool,
+        block_table: Optional[torch.Tensor],
+        seqused_k: Optional[torch.Tensor],
+        k_scale: Optional[torch.Tensor],
+        v_scale: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return _C.varlen_fwd(
+            q, k, v,
+            cu_seqlens_q, cu_seqlens_k,
+            max_seqlen_q, max_seqlen_k,
+            softmax_scale, is_causal,
+            window_size_left, window_size_right, softcap,
+            alibi_slopes, dropout_p, philox_seed, philox_offset,
+            return_lse, block_table, seqused_k, k_scale, v_scale,
+        )
+
+    @_varlen_fwd_op.register_fake
+    def _(
+        q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+        softmax_scale, is_causal, window_size_left, window_size_right,
+        softcap, alibi_slopes, dropout_p, philox_seed, philox_offset,
+        return_lse, block_table, seqused_k, k_scale, v_scale,
+    ):
+        out = torch.empty_like(q)
+        lse = (
+            torch.empty((q.size(0), q.size(1)), device=q.device, dtype=torch.float32)
+            if return_lse else torch.empty((0,), device=q.device, dtype=torch.float32)
+        )
+        return out, lse
+
+    @torch.library.custom_op("v100_flash_attn::kvcache_fwd", mutates_args=())
+    def _kvcache_fwd_op(
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        cache_seqlens: Optional[torch.Tensor],
+        block_table: Optional[torch.Tensor],
+        softmax_scale: float,
+        is_causal: bool,
+        window_size_left: int,
+        window_size_right: int,
+        softcap: float,
+        alibi_slopes: Optional[torch.Tensor],
+        return_lse: bool,
+        num_splits: int,
+        k_scale: Optional[torch.Tensor],
+        v_scale: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return _C.kvcache_fwd(
+            q, k_cache, v_cache,
+            cache_seqlens, block_table,
+            softmax_scale, is_causal,
+            window_size_left, window_size_right, softcap,
+            alibi_slopes, return_lse, num_splits, k_scale, v_scale,
+        )
+
+    @_kvcache_fwd_op.register_fake
+    def _(
+        q, k_cache, v_cache, cache_seqlens, block_table,
+        softmax_scale, is_causal, window_size_left, window_size_right,
+        softcap, alibi_slopes, return_lse, num_splits, k_scale, v_scale,
+    ):
+        out = torch.empty_like(q)
+        lse = (
+            torch.empty((q.size(0), q.size(2), q.size(1)), device=q.device, dtype=torch.float32)
+            if return_lse else torch.empty((0,), device=q.device, dtype=torch.float32)
+        )
+        return out, lse
+else:
+    _varlen_fwd_op = _C.varlen_fwd
+    _kvcache_fwd_op = _C.kvcache_fwd
+
+
+# Varlen ragged-batching drop-in (THD, contiguous or paged KV-cache).
 def flash_attn_varlen_func(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     cu_seqlens_q: torch.Tensor,
-    cu_seqlens_k: torch.Tensor,
+    cu_seqlens_k: Optional[torch.Tensor],
     max_seqlen_q: int,
     max_seqlen_k: int,
     dropout_p: float = 0.0,
@@ -380,20 +473,26 @@ def flash_attn_varlen_func(
     deterministic: bool = False,
     return_attn_probs: bool = False,
     return_softmax_lse: bool = False,
+    block_table: Optional[torch.Tensor] = None,
+    seqused_k: Optional[torch.Tensor] = None,
+    k_scale: Optional[torch.Tensor] = None,
+    v_scale: Optional[torch.Tensor] = None,
 ):
     sm_scale = float(softmax_scale) if softmax_scale is not None else -1.0
     wl, wr = int(window_size[0]), int(window_size[1])
     want_lse = bool(return_attn_probs or return_softmax_lse)
 
-    if not (q.requires_grad or k.requires_grad or v.requires_grad):
-        out, lse = _C.varlen_fwd(
+    if block_table is not None or not (q.requires_grad or k.requires_grad or v.requires_grad):
+        if block_table is not None and (q.requires_grad or k.requires_grad or v.requires_grad):
+            raise ValueError("Backward pass is not supported for paged KV-cache varlen attention")
+        out, lse = _varlen_fwd_op(
             q, k, v,
             cu_seqlens_q, cu_seqlens_k,
             int(max_seqlen_q), int(max_seqlen_k),
             sm_scale, bool(causal),
             wl, wr, float(softcap), alibi_slopes, float(dropout_p),
             random.getrandbits(63) if dropout_p > 0.0 else 0, 0,
-            want_lse,
+            want_lse, block_table, seqused_k, k_scale, v_scale,
         )
     else:
         out, lse = _V100FlashAttnVarlenFunc.apply(
@@ -412,7 +511,7 @@ def flash_attn_varlen_func(
     return out
 
 
-# Contiguous / paged KV-cache decode drop-in (BSHD).
+# Contiguous / paged KV-cache decode drop-in (BSHD, FP16 or INT8 per-token-head KV).
 def flash_attn_with_kvcache(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -428,6 +527,8 @@ def flash_attn_with_kvcache(
     alibi_slopes: Optional[torch.Tensor] = None,
     num_splits: int = 0,
     return_softmax_lse: bool = False,
+    k_scale: Optional[torch.Tensor] = None,
+    v_scale: Optional[torch.Tensor] = None,
 ):
     B = q.size(0)
     if isinstance(cache_seqlens, int):
@@ -481,12 +582,13 @@ def flash_attn_with_kvcache(
 
     sm_scale = float(softmax_scale) if softmax_scale is not None else -1.0
     wl, wr = int(window_size[0]), int(window_size[1])
-    out, lse = _C.kvcache_fwd(
+    out, lse = _kvcache_fwd_op(
         q, k_cache, v_cache,
         cache_seqlens, block_table,
         sm_scale, bool(causal),
         wl, wr, float(softcap), alibi_slopes,
         bool(return_softmax_lse), int(num_splits),
+        k_scale, v_scale,
     )
     if return_softmax_lse:
         return out, lse
