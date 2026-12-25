@@ -74,6 +74,12 @@ struct FlashAttnFwdParams {
     int64_t v_scale_stride_block;
     int64_t v_scale_stride_n;
     int64_t v_scale_stride_h;
+
+    // Optional Graph-Safe persistent varlen metadata (device pointers; fixed grid, zero host sync)
+    const int32_t* __restrict__ graph_cu_m_blocks;  // [max_B + 1] prefix sum of ceil_div(seqlen_q[b], BR)
+    const int32_t* __restrict__ graph_total_tiles;  // [1] total active (b, q_blk, h_q) tiles
+    uint32_t*      __restrict__ graph_tile_counter; // [1] per-layer atomic work counter
+    const int32_t* __restrict__ graph_num_seqs;     // [1] actual batch size B (<= max_B)
 };
 
 struct FlashAttnBwdParams {
@@ -125,6 +131,19 @@ struct FlashAttnBwdParams {
 };
 
 cudaError_t run_flash_attn_fwd_sm70(const FlashAttnFwdParams& p, cudaStream_t stream = 0);
+
+cudaError_t run_varlen_graph_prep_sm70(
+    const int32_t* cu_seqlens_q,
+    const int32_t* num_seqs,
+    int32_t* cu_m_blocks_out,
+    int32_t* total_tiles_out,
+    uint32_t* tile_counters,
+    int num_layers,
+    int max_batch_size,
+    int num_heads,
+    int block_m,
+    cudaStream_t stream = 0
+);
 
 cudaError_t run_flash_decoding_sm70(
     const FlashAttnFwdParams& p,

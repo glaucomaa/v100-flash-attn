@@ -640,6 +640,25 @@ inline cudaError_t dispatch_fwd_causal(const FlashAttnFwdParams& p, cudaStream_t
     const int max_q_blks = (p.N_q + BR - 1) / BR;
     dim3 block(NUM_WARPS * 32);
 
+    // Graph-Safe persistent varlen path (fixed grid, zero host metadata/sync, CUDA Graph replayable).
+    if constexpr (EXACT_D && (D_PAD == 64 || D_PAD == 128 || D_PAD == 256)) {
+        if (p.graph_cu_m_blocks != nullptr && p.graph_total_tiles != nullptr && p.graph_tile_counter != nullptr) {
+            constexpr bool compact = D_PAD == 256 && BC == 16;
+            constexpr int graph_min_blocks = (IS_INT8_KV && D_PAD == 64 && MIN_BLOCKS >= 3)
+                ? 2 : ((MIN_BLOCKS >= 6) ? 4 : ((MIN_BLOCKS >= 4 && D_PAD <= 80) ? 3 : MIN_BLOCKS));
+            const int ctas = 80 * graph_min_blocks;
+            auto gk = p.is_causal
+                ? flash_attn_fwd_graph_varlen_kernel<D_PAD,BC,NUM_WARPS,true,EXACT_D,HAS_FEATURES,
+                      IS_PAGED,MIN_BLOCKS,SEPARATE_KV,WIDE_CAUSAL,true,compact,IS_INT8_KV>
+                : flash_attn_fwd_graph_varlen_kernel<D_PAD,BC,NUM_WARPS,false,EXACT_D,HAS_FEATURES,
+                      IS_PAGED,MIN_BLOCKS,SEPARATE_KV,WIDE_V,true,compact,IS_INT8_KV>;
+            if constexpr (SMEM_BYTES > 49152)
+                cudaFuncSetAttribute(gk, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
+            gk<<<dim3(ctas), block, SMEM_BYTES, stream>>>(p);
+            return cudaGetLastError();
+        }
+    }
+
     // Persistent longest-KV-first work-stealing scheduler for unbalanced / mixed varlen batches.
     if constexpr (!IS_INT8_KV) {
         const int pv_mode = persistent_varlen_mode();
@@ -714,6 +733,9 @@ inline cudaError_t launch_flash_attn_fwd_sm70(const FlashAttnFwdParams& p, cudaS
         } else if (p.D == 128) {
             if (!has_feat) return dispatch_fwd_causal<128, 16, 4, true, false, true, 3, false, false, false, true>(p, stream);
             return                dispatch_fwd_causal<128, 16, 4, true, true,  true, 2, false, false, false, true>(p, stream);
+        } else if (p.D == 256) {
+            if (!has_feat) return dispatch_fwd_causal<256, 16, 4, true, false, true, 2, false, true,  true,  true>(p, stream);
+            return                dispatch_fwd_causal<256, 16, 4, true, true,  true, 1, false, false, false, true>(p, stream);
         }
         return cudaErrorNotSupported;
     }
@@ -759,9 +781,10 @@ inline cudaError_t launch_flash_attn_fwd_sm70(const FlashAttnFwdParams& p, cudaS
         if (!has_feat) return dispatch_fwd_causal<128, 16, 4, false, false, false, 2>(p, stream);
         return               dispatch_fwd_causal<128, 16, 4, false, true, false, 2>(p, stream);
     } else if (p.D == 256) {
-        if (is_paged) return dispatch_fwd_causal<256, 16, 4, true, true, true,  1>(p, stream);
-        if (!has_feat) return dispatch_fwd_causal<256, 16, 4, true, false, false, 3, false, true>(p, stream);
-        return                dispatch_fwd_causal<256, 16, 4, true, true, false, 1>(p, stream);
+        if (!has_feat && is_paged)  return dispatch_fwd_causal<256, 16, 4, true, false, true,  2, false, true>(p, stream);
+        if (is_paged)               return dispatch_fwd_causal<256, 16, 4, true, true,  true,  1>(p, stream);
+        if (!has_feat)              return dispatch_fwd_causal<256, 16, 4, true, false, false, 3, false, true>(p, stream);
+        return                             dispatch_fwd_causal<256, 16, 4, true, true,  false, 1>(p, stream);
     }
     return cudaErrorNotSupported;
 }

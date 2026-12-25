@@ -3,7 +3,7 @@
 FP16 FlashAttention, FlashDecoding, and deterministic backward for **Tesla V100 (`sm_70`)** built on raw `HMMA.884` (`mma.sync.aligned.m8n8k4`) PTX.
 
 - Interfaces: PyTorch SDPA (`BHSD`), FlashAttention (`BSHD` / `THD` varlen / paged KV-cache), xFormers (`BMHK`), and a standalone **C ABI** (`libv100_flash_attn.so`, links only `libcudart`).
-- **0 register spills** across all 332 compiled `sm_70` specializations (`ptxas -v -warn-spills`).
+- **0 register spills** across all 383 compiled `sm_70` specializations (`ptxas -v -warn-spills`).
 - Verified on V100-SXM3-32GB (CUDA 12.8 / PyTorch 2.10): **2718/2718** official PyTorch CUDA SDPA tests, **0** `compute-sanitizer` errors/hazards.
 
 ---
@@ -173,7 +173,7 @@ Measured against upstream [`llama.cpp`](https://github.com/ggml-org/llama.cpp) `
 | Standalone C ABI Decode Plan (`test_decode_plan.py`) | **12/12 PASS** | Dual streams, CUDA Graph replay, guard bytes, invalid-arg rejection |
 | Core drop-in, I/O parity, varlen, paged KV, full suite | **ALL PASS** | `test_optimized_paths`, `test_dropin_apis`, `test_full_suite`, `check_io_parity` |
 | Resource + speed gates vs CUTLASS, `ai-bond`, xFormers | **167/167 PASS** | `49/49` binary + `24/24` xFormers + `14/14` training + `80/80` sweeps |
-| `ptxas` (`sm_70`) | **332/332 spill-free** | `0` bytes spill stores, `0` bytes spill loads |
+| `ptxas` (`sm_70`) | **383/383 spill-free** | `0` bytes spill stores, `0` bytes spill loads |
 | `compute-sanitizer` (`memcheck` & `racecheck`) | **0 errors / 0 hazards** | Forward, backward, paged decode, and Decode Plan |
 
 </details>
@@ -280,6 +280,32 @@ Compile-time specialized `IS_PAGED` and `IS_INT8_KV` paths with **0 register spi
 
 </details>
 
+<details>
+<summary><b>11. FULL CUDA Graph Persistent Varlen, Tuned FlashDecoding &amp; D=256 INT8 KV (5×, ms)</b></summary>
+
+Graph-safe fixed-grid persistent varlen (`flash_attn_varlen_graph_prep` + `graph_metadata`, 1 `cudaGraphLaunch` across 24 layers and arbitrary dynamic batch shapes), `PackedFwdArgs` reduced from `157 → 97–98` regs (`4` blocks/SM, `25%` occupancy) with wave-aware 80-SM Split-K, and `D=256` INT8 KV (`99` regs, `4.1 KB` decode / `25.3 KB` varlen smem, **0 spills**, `benchmarks/bench_wave2_optimizations.py`).
+
+**FULL CUDA Graph Varlen (24 layers, 1 `cudaGraphLaunch`) vs 24 Eager Launches (`5×`, ms):**
+
+| Workload (24 layers) | Eager 24× | FULL Graph | Speedup |
+|---|---:|---:|---:|
+| `1×512 H=16/16 D=64 C=0` | 1.142 | **0.753** | **1.52×** |
+| `64×32 H=16/16 D=64 C=0` | 1.129 | **0.953** | **1.18×** |
+| `1×512 H=16/8 D=128 C=1` | 1.507 | **1.334** | **1.13×** |
+| `16×512 H=16/8 D=128 C=1` | 11.069 | **11.083** | 1.00× |
+
+**Tuned `flash_decoding` (`97–99` regs + Wave-Aware 80-SM Splits, `5×`, ms, `page_size=16`):**
+
+| Workload | FP16 S=1 | FP16 Wave | INT8 S=1 | INT8 Wave | Best vs FP16 S=1 |
+|---|---:|---:|---:|---:|---:|
+| `B=1 H=20/20 D=64 kv=1500` | 0.070 | **0.067** | 0.071 | 0.068 | **1.05×** |
+| `B=5 H=20/20 D=64 kv=1500` | 0.088 | 0.090 | 0.087 | **0.077** | **1.15×** |
+| `B=10 H=20/20 D=64 kv=1500` | 0.124 | 0.131 | **0.099** | 0.103 | **1.25×** |
+| `B=32 H=20/20 D=64 kv=1500` | 0.309 | 0.309 | **0.202** | **0.202** | **1.53×** |
+| `B=4 H=16/4 D=256 kv=2048` | 0.123 | **0.081** | 0.223 | **0.102** | **1.52×** |
+
+</details>
+
 ---
 
 ## Kernels
@@ -370,6 +396,7 @@ python tests/test_optimized_paths.py
 python tests/test_dropin_apis.py
 python tests/test_full_suite.py
 python tests/test_paged_varlen_int8_kv.py
+python tests/test_wave2_graph_varlen_d256.py
 python tests/check_io_parity.py
 
 # Official PyTorch CUDA SDPA suite (2718 executed, 0 failures)
@@ -382,6 +409,7 @@ python benchmarks/bench_5x_suite.py --repeats 5 \
 # Persistent FA megakernels & paged varlen / INT8 KV benchmarks
 python benchmarks/bench_persistent_megakernels.py --repeats 5
 python benchmarks/bench_paged_varlen_int8_kv.py --repeats 5
+python benchmarks/bench_wave2_optimizations.py --repeats 5
 
 # End-to-end single-GPU Qwen3-8B (FP16/INT8/INT4) & Qwen3-1.7B training benchmark
 python benchmarks/bench_e2e_llm.py --repeats 5 \

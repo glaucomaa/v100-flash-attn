@@ -255,7 +255,7 @@ static inline void bind_int8_kv_scales(
 ) {
     TORCH_CHECK(v_cache.scalar_type() == torch::kInt8, "v_cache must be int8 when k_cache is int8");
     TORCH_CHECK(p.block_table != nullptr, "INT8 per-token-head KV-cache requires block_table");
-    TORCH_CHECK(p.D == 64 || p.D == 128, "INT8 KV-cache supports head_dim 64 or 128, got ", p.D);
+    TORCH_CHECK(p.D == 64 || p.D == 128 || p.D == 256, "INT8 KV-cache supports head_dim 64, 128 or 256, got ", p.D);
     TORCH_CHECK(k_scale_.has_value() && k_scale_->defined() && v_scale_.has_value() && v_scale_->defined(),
                 "k_scale and v_scale are required for INT8 KV-cache");
     const auto& ks = *k_scale_;
@@ -280,6 +280,55 @@ static inline void bind_int8_kv_scales(
     p.v_scale_stride_h     = vs.stride(2);
 }
 
+// Device-side prep for FULL CUDA Graph persistent varlen (1 CTA, zero host sync).
+void v100_varlen_graph_prep(
+    const torch::Tensor& cu_seqlens_q,
+    c10::optional<torch::Tensor> num_seqs_,
+    torch::Tensor cu_m_blocks_out,
+    torch::Tensor total_tiles_out,
+    torch::Tensor tile_counters,
+    int num_heads,
+    int block_m
+) {
+    TORCH_CHECK(cu_seqlens_q.is_cuda() && cu_seqlens_q.scalar_type() == torch::kInt32 &&
+                cu_seqlens_q.is_contiguous() && cu_seqlens_q.dim() == 1 && cu_seqlens_q.size(0) >= 2,
+                "cu_seqlens_q must be contiguous CUDA int32 1D [max_B + 1]");
+    const c10::cuda::CUDAGuard device_guard(cu_seqlens_q.device());
+    int max_B = (int)cu_seqlens_q.size(0) - 1;
+    TORCH_CHECK(cu_m_blocks_out.is_cuda() && cu_m_blocks_out.scalar_type() == torch::kInt32 &&
+                cu_m_blocks_out.is_contiguous() && cu_m_blocks_out.numel() >= max_B + 1,
+                "cu_m_blocks_out must be contiguous CUDA int32 [>= max_B + 1]");
+    TORCH_CHECK(total_tiles_out.is_cuda() && total_tiles_out.scalar_type() == torch::kInt32 &&
+                total_tiles_out.is_contiguous() && total_tiles_out.numel() >= 1,
+                "total_tiles_out must be contiguous CUDA int32 [>= 1]");
+    TORCH_CHECK(tile_counters.is_cuda() && tile_counters.scalar_type() == torch::kInt32 &&
+                tile_counters.is_contiguous() && tile_counters.numel() >= 1,
+                "tile_counters must be contiguous CUDA int32 [>= 1]");
+    TORCH_CHECK(num_heads > 0 && block_m > 0, "Invalid num_heads or block_m");
+
+    const int32_t* ns_ptr = nullptr;
+    if (num_seqs_.has_value() && num_seqs_->defined()) {
+        TORCH_CHECK(num_seqs_->is_cuda() && num_seqs_->scalar_type() == torch::kInt32 &&
+                    num_seqs_->is_contiguous() && num_seqs_->numel() >= 1,
+                    "num_seqs must be contiguous CUDA int32 [>= 1]");
+        ns_ptr = num_seqs_->data_ptr<int32_t>();
+    }
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    cudaError_t err = v100_fa::run_varlen_graph_prep_sm70(
+        cu_seqlens_q.data_ptr<int32_t>(),
+        ns_ptr,
+        cu_m_blocks_out.data_ptr<int32_t>(),
+        total_tiles_out.data_ptr<int32_t>(),
+        reinterpret_cast<uint32_t*>(tile_counters.data_ptr<int32_t>()),
+        (int)tile_counters.numel(),
+        max_B,
+        num_heads,
+        block_m,
+        stream
+    );
+    TORCH_CHECK(err == cudaSuccess, "v100_varlen_graph_prep CUDA error: ", cudaGetErrorString(err));
+}
+
 // Varlen forward: Q [total_q, H_q, D], K/V contiguous [total_k, H_kv, D] or paged [num_blocks, block_size, H_kv, D].
 std::tuple<torch::Tensor, torch::Tensor> v100_varlen_fwd(
     const torch::Tensor& q,
@@ -302,7 +351,11 @@ std::tuple<torch::Tensor, torch::Tensor> v100_varlen_fwd(
     c10::optional<torch::Tensor> block_table_ = c10::nullopt,
     c10::optional<torch::Tensor> seqused_k_ = c10::nullopt,
     c10::optional<torch::Tensor> k_scale_ = c10::nullopt,
-    c10::optional<torch::Tensor> v_scale_ = c10::nullopt
+    c10::optional<torch::Tensor> v_scale_ = c10::nullopt,
+    c10::optional<torch::Tensor> graph_cu_m_blocks_ = c10::nullopt,
+    c10::optional<torch::Tensor> graph_total_tiles_ = c10::nullopt,
+    c10::optional<torch::Tensor> graph_tile_counter_ = c10::nullopt,
+    c10::optional<torch::Tensor> graph_num_seqs_ = c10::nullopt
 ) {
     const bool is_paged = block_table_.has_value() && block_table_->defined();
     TORCH_CHECK(q.dim() == 3 && q.stride(2) == 1 && q.is_cuda() && q.scalar_type() == torch::kHalf,
@@ -414,6 +467,31 @@ std::tuple<torch::Tensor, torch::Tensor> v100_varlen_fwd(
     p.rp_dropout = (dropout_p > 0.0) ? (1.0f / (1.0f - (float)dropout_p)) : 1.0f;
     p.philox_seed = (uint64_t)philox_seed;
     p.philox_offset = (uint64_t)philox_offset;
+
+    if (graph_cu_m_blocks_.has_value() && graph_cu_m_blocks_->defined()) {
+        TORCH_CHECK(graph_total_tiles_.has_value() && graph_total_tiles_->defined() &&
+                    graph_tile_counter_.has_value() && graph_tile_counter_->defined(),
+                    "Graph-safe varlen requires graph_cu_m_blocks, graph_total_tiles, and graph_tile_counter");
+        TORCH_CHECK(D == 64 || D == 128 || D == 256, "Graph-safe varlen supports head_dim 64, 128 or 256");
+        TORCH_CHECK(graph_cu_m_blocks_->is_cuda() && graph_cu_m_blocks_->scalar_type() == torch::kInt32 &&
+                    graph_cu_m_blocks_->is_contiguous() && graph_cu_m_blocks_->numel() >= B + 1,
+                    "Invalid graph_cu_m_blocks");
+        TORCH_CHECK(graph_total_tiles_->is_cuda() && graph_total_tiles_->scalar_type() == torch::kInt32 &&
+                    graph_total_tiles_->is_contiguous() && graph_total_tiles_->numel() >= 1,
+                    "Invalid graph_total_tiles");
+        TORCH_CHECK(graph_tile_counter_->is_cuda() && graph_tile_counter_->scalar_type() == torch::kInt32 &&
+                    graph_tile_counter_->is_contiguous() && graph_tile_counter_->numel() >= 1,
+                    "Invalid graph_tile_counter");
+        p.graph_cu_m_blocks  = graph_cu_m_blocks_->data_ptr<int32_t>();
+        p.graph_total_tiles  = graph_total_tiles_->data_ptr<int32_t>();
+        p.graph_tile_counter = reinterpret_cast<uint32_t*>(graph_tile_counter_->data_ptr<int32_t>());
+        if (graph_num_seqs_.has_value() && graph_num_seqs_->defined()) {
+            TORCH_CHECK(graph_num_seqs_->is_cuda() && graph_num_seqs_->scalar_type() == torch::kInt32 &&
+                        graph_num_seqs_->is_contiguous() && graph_num_seqs_->numel() >= 1,
+                        "Invalid graph_num_seqs");
+            p.graph_num_seqs = graph_num_seqs_->data_ptr<int32_t>();
+        }
+    }
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     cudaError_t err = v100_fa::run_flash_attn_fwd_sm70(p, stream);
@@ -808,6 +886,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("k_scale") = c10::nullopt, pybind11::arg("v_scale") = c10::nullopt);
     m.def("append_kv", &append_kv);
     m.def("fwd",         &v100_fwd,         "V100 SM_70 FlashAttention-2/3 forward (+ FlashDecoding)");
+    m.def("varlen_graph_prep", &v100_varlen_graph_prep, "Device-side prep for FULL CUDA Graph persistent varlen",
+          pybind11::arg("cu_seqlens_q"), pybind11::arg("num_seqs"),
+          pybind11::arg("cu_m_blocks_out"), pybind11::arg("total_tiles_out"),
+          pybind11::arg("tile_counters"), pybind11::arg("num_heads"), pybind11::arg("block_m"));
     m.def("varlen_fwd",  &v100_varlen_fwd,  "V100 SM_70 FlashAttention-2/3 varlen forward",
           pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("v"),
           pybind11::arg("cu_seqlens_q"), pybind11::arg("cu_seqlens_k"),
@@ -820,7 +902,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("block_table") = c10::nullopt,
           pybind11::arg("seqused_k") = c10::nullopt,
           pybind11::arg("k_scale") = c10::nullopt,
-          pybind11::arg("v_scale") = c10::nullopt);
+          pybind11::arg("v_scale") = c10::nullopt,
+          pybind11::arg("graph_cu_m_blocks") = c10::nullopt,
+          pybind11::arg("graph_total_tiles") = c10::nullopt,
+          pybind11::arg("graph_tile_counter") = c10::nullopt,
+          pybind11::arg("graph_num_seqs") = c10::nullopt);
     m.def("kvcache_fwd", &v100_kvcache_fwd, "V100 SM_70 FlashAttention-2/3 KV-cache / Paged forward",
           pybind11::arg("q"), pybind11::arg("k_cache"), pybind11::arg("v_cache"),
           pybind11::arg("cache_seqlens"), pybind11::arg("block_table"),

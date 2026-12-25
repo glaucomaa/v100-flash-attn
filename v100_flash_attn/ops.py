@@ -362,8 +362,35 @@ def flash_attn_func(
     return out.transpose(1, 2).contiguous()
 
 
+def varlen_block_m(head_dim: int) -> int:
+    """Return the query tile size BlockM used by persistent varlen for a given head_dim."""
+    return 32 if head_dim == 256 else 64
+
+
 # torch.compile custom_op wrappers for inference varlen & KV-cache paths.
 if hasattr(torch.library, "custom_op"):
+    @torch.library.custom_op(
+        "v100_flash_attn::varlen_graph_prep",
+        mutates_args=("cu_m_blocks_out", "total_tiles_out", "tile_counters"),
+    )
+    def _varlen_graph_prep_op(
+        cu_seqlens_q: torch.Tensor,
+        num_seqs: Optional[torch.Tensor],
+        cu_m_blocks_out: torch.Tensor,
+        total_tiles_out: torch.Tensor,
+        tile_counters: torch.Tensor,
+        num_heads: int,
+        block_m: int,
+    ) -> None:
+        _C.varlen_graph_prep(
+            cu_seqlens_q, num_seqs, cu_m_blocks_out, total_tiles_out,
+            tile_counters, num_heads, block_m,
+        )
+
+    @_varlen_graph_prep_op.register_fake
+    def _(cu_seqlens_q, num_seqs, cu_m_blocks_out, total_tiles_out, tile_counters, num_heads, block_m):
+        return None
+
     @torch.library.custom_op("v100_flash_attn::varlen_fwd", mutates_args=())
     def _varlen_fwd_op(
         q: torch.Tensor,
@@ -387,6 +414,10 @@ if hasattr(torch.library, "custom_op"):
         seqused_k: Optional[torch.Tensor],
         k_scale: Optional[torch.Tensor],
         v_scale: Optional[torch.Tensor],
+        graph_cu_m_blocks: Optional[torch.Tensor],
+        graph_total_tiles: Optional[torch.Tensor],
+        graph_tile_counter: Optional[torch.Tensor],
+        graph_num_seqs: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         return _C.varlen_fwd(
             q, k, v,
@@ -396,6 +427,7 @@ if hasattr(torch.library, "custom_op"):
             window_size_left, window_size_right, softcap,
             alibi_slopes, dropout_p, philox_seed, philox_offset,
             return_lse, block_table, seqused_k, k_scale, v_scale,
+            graph_cu_m_blocks, graph_total_tiles, graph_tile_counter, graph_num_seqs,
         )
 
     @_varlen_fwd_op.register_fake
@@ -404,6 +436,7 @@ if hasattr(torch.library, "custom_op"):
         softmax_scale, is_causal, window_size_left, window_size_right,
         softcap, alibi_slopes, dropout_p, philox_seed, philox_offset,
         return_lse, block_table, seqused_k, k_scale, v_scale,
+        graph_cu_m_blocks, graph_total_tiles, graph_tile_counter, graph_num_seqs,
     ):
         out = torch.empty_like(q)
         lse = (
@@ -451,11 +484,28 @@ if hasattr(torch.library, "custom_op"):
         )
         return out, lse
 else:
+    _varlen_graph_prep_op = _C.varlen_graph_prep
     _varlen_fwd_op = _C.varlen_fwd
     _kvcache_fwd_op = _C.kvcache_fwd
 
 
-# Varlen ragged-batching drop-in (THD, contiguous or paged KV-cache).
+def flash_attn_varlen_graph_prep(
+    cu_seqlens_q: torch.Tensor,
+    num_seqs: Optional[torch.Tensor],
+    cu_m_blocks_out: torch.Tensor,
+    total_tiles_out: torch.Tensor,
+    tile_counters: torch.Tensor,
+    num_heads: int,
+    block_m: int = 64,
+) -> None:
+    """Prepare device-side persistent varlen tile metadata once per forward step inside a FULL CUDA Graph."""
+    _varlen_graph_prep_op(
+        cu_seqlens_q, num_seqs, cu_m_blocks_out, total_tiles_out,
+        tile_counters, int(num_heads), int(block_m),
+    )
+
+
+# Varlen ragged-batching drop-in (THD, contiguous or paged KV-cache, optional FULL CUDA Graph metadata).
 def flash_attn_varlen_func(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -477,14 +527,19 @@ def flash_attn_varlen_func(
     seqused_k: Optional[torch.Tensor] = None,
     k_scale: Optional[torch.Tensor] = None,
     v_scale: Optional[torch.Tensor] = None,
+    graph_metadata: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = None,
 ):
     sm_scale = float(softmax_scale) if softmax_scale is not None else -1.0
     wl, wr = int(window_size[0]), int(window_size[1])
     want_lse = bool(return_attn_probs or return_softmax_lse)
 
-    if block_table is not None or not (q.requires_grad or k.requires_grad or v.requires_grad):
-        if block_table is not None and (q.requires_grad or k.requires_grad or v.requires_grad):
-            raise ValueError("Backward pass is not supported for paged KV-cache varlen attention")
+    g_cu_m = g_tot = g_cnt = g_ns = None
+    if graph_metadata is not None:
+        g_cu_m, g_tot, g_cnt, g_ns = graph_metadata
+
+    if block_table is not None or graph_metadata is not None or not (q.requires_grad or k.requires_grad or v.requires_grad):
+        if (block_table is not None or graph_metadata is not None) and (q.requires_grad or k.requires_grad or v.requires_grad):
+            raise ValueError("Backward pass is not supported for paged or graph-safe varlen attention")
         out, lse = _varlen_fwd_op(
             q, k, v,
             cu_seqlens_q, cu_seqlens_k,
@@ -493,6 +548,7 @@ def flash_attn_varlen_func(
             wl, wr, float(softcap), alibi_slopes, float(dropout_p),
             random.getrandbits(63) if dropout_p > 0.0 else 0, 0,
             want_lse, block_table, seqused_k, k_scale, v_scale,
+            g_cu_m, g_tot, g_cnt, g_ns,
         )
     else:
         out, lse = _V100FlashAttnVarlenFunc.apply(

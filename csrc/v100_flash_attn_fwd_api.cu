@@ -12,6 +12,24 @@ cudaError_t run_flash_attn_fwd_sm70(const FlashAttnFwdParams& p, cudaStream_t st
     return launch_flash_attn_fwd_sm70(p, stream);
 }
 
+cudaError_t run_varlen_graph_prep_sm70(
+    const int32_t* cu_seqlens_q,
+    const int32_t* num_seqs,
+    int32_t* cu_m_blocks_out,
+    int32_t* total_tiles_out,
+    uint32_t* tile_counters,
+    int num_layers,
+    int max_batch_size,
+    int num_heads,
+    int block_m,
+    cudaStream_t stream
+) {
+    return launch_varlen_graph_prep_sm70(
+        cu_seqlens_q, num_seqs, cu_m_blocks_out, total_tiles_out, tile_counters,
+        num_layers, max_batch_size, num_heads, block_m, stream
+    );
+}
+
 cudaError_t run_flash_decoding_sm70(
     const FlashAttnFwdParams& p,
     float* O_partial,

@@ -698,9 +698,48 @@ inline int choose_decode_splits(const FlashAttnFwdParams& p, int available) {
         if (splits > cap) splits = cap;
         return max(1, min(64, splits));
     }
-    int min_tokens = packed ? 128 : max(128, 4 * (1024 / p.D));
-    int target = int(239 / blocks + 1);
-    return min(max_splits, min(target, max(1, length / min_tokens)));
+    // Wave-aware 80-SM split heuristic for SIMT / packed decode.
+    const int min_kv_per_split = packed ? 128 : 64;
+    const int max_useful = max(1, length / min_kv_per_split);
+    const int cap = min(min(max_splits, 32), max_useful);
+    if (cap <= 1 || blocks <= 0) return 1;
+
+    constexpr int NUM_SMS = 80;
+    auto wave_eff = [&](int s) -> float {
+        int64_t total = blocks * s;
+        int64_t waves = (total + NUM_SMS - 1) / NUM_SMS;
+        return float(total) / float(waves * NUM_SMS);
+    };
+
+    if (blocks < NUM_SMS) {
+        int desired = int((2 * NUM_SMS + blocks - 1) / blocks);
+        if (desired > cap) desired = cap;
+        int best_s = desired;
+        float best_eff = wave_eff(desired);
+        for (int s = max(2, desired); s <= min(cap, 16); ++s) {
+            if (length / s < 128 && s > desired) break;
+            int64_t total = blocks * s;
+            float eff = wave_eff(s);
+            if (eff > best_eff + 0.05f && total <= 4 * NUM_SMS) {
+                best_eff = eff;
+                best_s = s;
+            }
+        }
+        return max(1, best_s);
+    }
+
+    // blocks >= 80: split only when wave-tail gain > 15% and each split has >= 256 KV tokens.
+    float best_eff = wave_eff(1);
+    int best_s = 1;
+    int max_tail_s = min(cap, min(4, max(1, length / 256)));
+    for (int s = 2; s <= max_tail_s; ++s) {
+        float eff = wave_eff(s);
+        if (eff > best_eff + 0.15f) {
+            best_eff = eff;
+            best_s = s;
+        }
+    }
+    return best_s;
 }
 
 // A packed HMMA CTA shares each K/V tile across tokens and heads.
@@ -771,7 +810,7 @@ inline cudaError_t launch_flash_decoding_sm70(
     if (p.D < 8 || p.D % 8 != 0 || num_splits < 1 || num_splits > 64 || (!O_partial && (num_splits > 1 || p.cu_seqlens_q)) ||
         (O_partial && !LSE_partial)) return cudaErrorInvalidValue;
     if (p.k_scales != nullptr) {
-        if (!p.block_table || !p.v_scales || (p.D != 64 && p.D != 128)) return cudaErrorNotSupported;
+        if (!p.block_table || !p.v_scales || (p.D != 64 && p.D != 128 && p.D != 256)) return cudaErrorNotSupported;
         const int g = select_gqa_group(p.H_q, p.H_kv);
         auto launch_i8 = [&](auto d_tag) -> cudaError_t {
             constexpr int D_PAD = decltype(d_tag)::value;
@@ -792,8 +831,9 @@ inline cudaError_t launch_flash_decoding_sm70(
             if (g == 2) return dispatch_gqa_paged<D_PAD, 2, true>(p, O_partial, LSE_partial, num_splits, stream);
             return dispatch_gqa_paged<D_PAD, 1, true>(p, O_partial, LSE_partial, num_splits, stream);
         };
-        return (p.D == 64) ? launch_i8(std::integral_constant<int, 64>{})
-                           : launch_i8(std::integral_constant<int, 128>{});
+        if (p.D == 64)  return launch_i8(std::integral_constant<int, 64>{});
+        if (p.D == 128) return launch_i8(std::integral_constant<int, 128>{});
+        return launch_i8(std::integral_constant<int, 256>{});
     }
     if (can_use_hmma_gqa_decode(p)) {
         // Single-launch fused Split-K + last-block reduction (no 2nd kernel launch!)
@@ -821,8 +861,8 @@ inline cudaError_t launch_flash_decoding_sm70(
             auto run = [&](const auto& args) {
                 using Payload = std::decay_t<decltype(args)>;
                 auto fn = p.block_table
-                    ? flash_decoding_gqa_splitk_kernel<D_PAD,1,true,threads,8,false,Payload>
-                    : flash_decoding_gqa_splitk_kernel<D_PAD,1,false,threads,8,false,Payload>;
+                    ? flash_decoding_gqa_splitk_kernel<D_PAD,1,true,threads,4,false,Payload>
+                    : flash_decoding_gqa_splitk_kernel<D_PAD,1,false,threads,4,false,Payload>;
                 fn<<<grid,threads,0,stream>>>(args,nullptr,nullptr,1,0);
             };
             if (PackedFwdArgs::supports(p)) run(PackedFwdArgs(p));

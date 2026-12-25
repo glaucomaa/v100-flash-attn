@@ -212,4 +212,120 @@ flash_attn_fwd_persistent_varlen_kernel(
     }
 }
 
+// Lightweight 1-CTA device-side prep kernel for FULL CUDA Graph persistent varlen.
+// Computes cu_m_blocks[0..B], total_tiles[0] = cu_m_blocks[B] * num_heads, and zeroes tile_counters[0..num_layers-1].
+__global__ void prepare_persistent_varlen_metadata_kernel(
+    const int32_t* __restrict__ cu_seqlens_q,
+    const int32_t* __restrict__ num_seqs,
+    int32_t* __restrict__ cu_m_blocks_out,
+    int32_t* __restrict__ total_tiles_out,
+    uint32_t* __restrict__ tile_counters,
+    int num_layers,
+    int max_batch_size,
+    int num_heads,
+    int block_m
+) {
+    for (int i = threadIdx.x; i < num_layers; i += blockDim.x) {
+        tile_counters[i] = 0u;
+    }
+    if (threadIdx.x == 0) {
+        int B = num_seqs ? num_seqs[0] : max_batch_size;
+        if (B < 0) B = 0;
+        if (B > max_batch_size) B = max_batch_size;
+        int32_t acc = 0;
+        cu_m_blocks_out[0] = 0;
+        for (int b = 0; b < B; ++b) {
+            int32_t len = cu_seqlens_q[b + 1] - cu_seqlens_q[b];
+            int32_t blks = (len > 0) ? ((len + block_m - 1) / block_m) : 0;
+            acc += blks;
+            cu_m_blocks_out[b + 1] = acc;
+        }
+        total_tiles_out[0] = acc * num_heads;
+    }
+}
+
+inline cudaError_t launch_varlen_graph_prep_sm70(
+    const int32_t* cu_seqlens_q,
+    const int32_t* num_seqs,
+    int32_t* cu_m_blocks_out,
+    int32_t* total_tiles_out,
+    uint32_t* tile_counters,
+    int num_layers,
+    int max_batch_size,
+    int num_heads,
+    int block_m,
+    cudaStream_t stream = 0
+) {
+    prepare_persistent_varlen_metadata_kernel<<<1, 128, 0, stream>>>(
+        cu_seqlens_q, num_seqs, cu_m_blocks_out, total_tiles_out, tile_counters,
+        num_layers, max_batch_size, num_heads, block_m
+    );
+    return cudaGetLastError();
+}
+
+// Graph-Safe persistent varlen kernel: fixed grid (80 * MIN_BLOCKS), all dynamic metadata in device memory.
+template <
+    int D_PAD,
+    int BC,
+    int NUM_WARPS,
+    bool IS_CAUSAL,
+    bool EXACT_D,
+    bool HAS_FEATURES,
+    bool IS_PAGED,
+    int MIN_BLOCKS,
+    bool SEPARATE_KV = false,
+    bool WIDE_V = false,
+    bool SWIZZLE_K = true,
+    bool COMPACT = (D_PAD == 256 && BC == 16),
+    bool IS_INT8_KV = false
+>
+__global__ void __launch_bounds__(NUM_WARPS * 32, (IS_INT8_KV && D_PAD == 64 && MIN_BLOCKS >= 3) ? 2 : ((MIN_BLOCKS >= 6) ? 4 : ((MIN_BLOCKS >= 4 && D_PAD <= 80) ? 3 : MIN_BLOCKS)))
+flash_attn_fwd_graph_varlen_kernel(const FlashAttnFwdParams p) {
+    extern __shared__ __half smem[];
+    uint32_t* s_ctrl = reinterpret_cast<uint32_t*>(smem);
+    const int tid = threadIdx.x;
+
+    if (tid == 0) {
+        int tt = p.graph_total_tiles[0];
+        int ns = p.graph_num_seqs ? p.graph_num_seqs[0] : p.B;
+        s_ctrl[1] = (tt > 0) ? uint32_t(tt) : 0u;
+        s_ctrl[2] = (ns > 0) ? uint32_t(ns) : 0u;
+    }
+    __syncthreads();
+    const uint32_t total_tiles = s_ctrl[1];
+    const int num_seqs = int(s_ctrl[2]);
+    __syncthreads();
+
+    if (total_tiles == 0u || num_seqs <= 0) return;
+
+    while (true) {
+        if (tid == 0) {
+            s_ctrl[0] = atomicAdd(p.graph_tile_counter, 1u);
+        }
+        __syncthreads();
+        uint32_t tile_id = s_ctrl[0];
+        __syncthreads();
+        if (tile_id >= total_tiles) break;
+
+        int m_global = int(tile_id / uint32_t(p.H_q));
+        int h_q      = int(tile_id % uint32_t(p.H_q));
+
+        // Binary search cu_m_blocks[0..num_seqs] for largest b with cu_m_blocks[b] <= m_global.
+        int lo = 0, hi = num_seqs;
+        while (lo + 1 < hi) {
+            int mid = (lo + hi) >> 1;
+            if (p.graph_cu_m_blocks[mid] <= m_global) lo = mid;
+            else hi = mid;
+        }
+        int b = lo;
+        int q_blk = m_global - p.graph_cu_m_blocks[b];
+
+        flash_attn_fwd_tile_body<D_PAD, BC, NUM_WARPS, IS_CAUSAL, EXACT_D, HAS_FEATURES,
+                                 IS_PAGED, SEPARATE_KV, WIDE_V, SWIZZLE_K, 0, COMPACT, false, IS_INT8_KV>(
+            p, smem, b, h_q, q_blk, nullptr, nullptr
+        );
+        __syncthreads();
+    }
+}
+
 } // namespace v100_fa
