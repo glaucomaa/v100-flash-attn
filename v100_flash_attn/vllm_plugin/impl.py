@@ -7,10 +7,13 @@ from .. import ops
 from .metadata import V100FlashAttentionMetadata
 
 try:
-    from vllm.attention.backends.abstract import AttentionImpl as _BaseImpl
+    from vllm.v1.attention.backend import AttentionImpl as _BaseImpl
 except Exception:
-    class _BaseImpl:
-        pass
+    try:
+        from vllm.attention.backends.abstract import AttentionImpl as _BaseImpl
+    except Exception:
+        class _BaseImpl:
+            pass
 
 
 class V100FlashAttentionImpl(_BaseImpl):

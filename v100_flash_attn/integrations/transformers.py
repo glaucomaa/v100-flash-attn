@@ -125,8 +125,18 @@ def v100_transformers_attention(
     return out_bhsd.transpose(1, 2).contiguous(), None
 
 
-def register_transformers(name: str = "v100_flash_attn") -> None:
-    """Register v100_flash_attn in HuggingFace transformers.AttentionInterface."""
+def register_transformers(name: str = "v100_attn") -> None:
+    """Register v100_flash_attn in HuggingFace transformers AttentionInterface.
+
+    Note: transformers 5.x treats any name containing "flash" as a HuggingFace Hub kernel
+    repo, so the default registered name is "v100_attn".
+    """
+    try:
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        ALL_ATTENTION_FUNCTIONS.register(name, v100_transformers_attention)
+        return
+    except ImportError:
+        pass
     try:
         from transformers import AttentionInterface
     except ImportError as exc:

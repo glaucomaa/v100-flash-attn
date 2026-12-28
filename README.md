@@ -376,7 +376,7 @@ out_dec  = vfa.flash_attn_mla_decode(q_nope_512, q_pe_64, kv_c_cache, k_pe_cache
 
 # 6. Drop-in flash_attn v2 compat, HuggingFace transformers & diffusers integrations
 from v100_flash_attn import compat  # flash_attn_qkvpacked_func, flash_attn_kvpacked_func, ...
-vfa.register_transformers()         # enables attn_implementation="v100_flash_attn"
+vfa.register_transformers()         # enables attn_implementation="v100_attn"
 vfa.patch_diffusers(pipe)           # installs V100FlashAttnProcessor on UNet / DiT / Flux
 ```
 
@@ -414,6 +414,7 @@ python -m v100_flash_attn.bench
 python tests/test_numerical_stability.py
 python tests/test_stage3_4_5.py
 python tests/test_training_compile_lora.py
+python tests/test_live_integrations.py
 python tests/test_decode_plan.py build_c/libv100_flash_attn.so
 python tests/test_optimized_paths.py
 python tests/test_dropin_apis.py

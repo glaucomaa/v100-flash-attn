@@ -7,18 +7,26 @@ from .impl import V100FlashAttentionImpl
 from .metadata import V100FlashAttentionMetadata, V100FlashAttentionMetadataBuilder
 
 try:
-    from vllm.attention.backends.abstract import AttentionBackend as _BaseBackend
+    from vllm.v1.attention.backend import (
+        AttentionBackend as _BaseBackend,
+        AttentionCGSupport as _AttentionCGSupport,
+    )
 except Exception:
-    class _BaseBackend:
-        pass
+    try:
+        from vllm.attention.backends.abstract import AttentionBackend as _BaseBackend
+    except Exception:
+        class _BaseBackend:
+            pass
+    _AttentionCGSupport = None
 
 
 def _resolve_cg_support():
-    try:
-        from vllm.v1.attention.backends.utils import AttentionCGSupport
-        return AttentionCGSupport.FULL_AND_PIECEWISE
-    except Exception:
-        return "FULL_AND_PIECEWISE"
+    if _AttentionCGSupport is not None:
+        if hasattr(_AttentionCGSupport, "ALWAYS"):
+            return _AttentionCGSupport.ALWAYS
+        if hasattr(_AttentionCGSupport, "FULL_AND_PIECEWISE"):
+            return _AttentionCGSupport.FULL_AND_PIECEWISE
+    return "ALWAYS"
 
 
 class V100FlashAttentionBackend(_BaseBackend):
@@ -60,6 +68,7 @@ class V100FlashAttentionBackend(_BaseBackend):
         block_size: int,
         num_kv_heads: int,
         head_size: int,
+        cache_dtype_str: str = "auto",
     ) -> Tuple[int, ...]:
         return (2, num_blocks, block_size, num_kv_heads, head_size)
 
@@ -67,10 +76,34 @@ class V100FlashAttentionBackend(_BaseBackend):
     def get_supported_head_sizes() -> List[int]:
         return list(V100FlashAttentionBackend.supported_head_sizes)
 
-    @staticmethod
-    def supports_dtype(dtype: torch.dtype) -> bool:
+    @classmethod
+    def supports_dtype(cls, dtype: torch.dtype) -> bool:
         return dtype == torch.float16
 
-    @staticmethod
-    def supports_kv_cache_dtype(kv_cache_dtype: str) -> bool:
-        return kv_cache_dtype in V100FlashAttentionBackend.supported_kv_cache_dtypes
+    @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype: str) -> bool:
+        return kv_cache_dtype in cls.supported_kv_cache_dtypes
+
+    @classmethod
+    def supports_sink(cls) -> bool:
+        return True
+
+    @classmethod
+    def supports_mm_prefix(cls) -> bool:
+        return True
+
+    @classmethod
+    def supports_non_causal(cls) -> bool:
+        return True
+
+    @classmethod
+    def supports_per_head_quant_scales(cls) -> bool:
+        return True
+
+    @classmethod
+    def supports_compute_capability(cls, capability) -> bool:
+        try:
+            major = capability[0] if isinstance(capability, tuple) else getattr(capability, "major", 7)
+            return int(major) == 7
+        except Exception:
+            return True
