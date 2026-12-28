@@ -47,7 +47,13 @@ if build_d256:
 if build_mla:
     sources.append("csrc/mla.cu")
 if build_bwd:
-    sources.append("csrc/v100_flash_attn_bwd_api.cu")
+    sources.extend([
+        "csrc/v100_flash_attn_bwd_api.cu",
+        "csrc/bwd_d64.cu",
+        "csrc/bwd_d128.cu",
+    ])
+    if build_d256:
+        sources.append("csrc/bwd_d256.cu")
 
 setup(
     name="v100_flash_attn",

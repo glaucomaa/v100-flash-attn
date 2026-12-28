@@ -62,8 +62,13 @@ def _is_v100_eligible(
     return True
 
 
+def _is_compiling() -> bool:
+    return hasattr(torch, "compiler") and torch.compiler.is_compiling()
+
+
 def _dense_training(q, k, v, sequence_axis):
-    return (q.size(sequence_axis) >= 512 and q.size(sequence_axis) % 64 == 0
+    return (not _is_compiling()
+            and q.size(sequence_axis) >= 512 and q.size(sequence_axis) % 64 == 0
             and q.shape == k.shape == v.shape and torch.is_grad_enabled()
             and os.getenv("V100_FA_FUSED_BWD") != "1")
 
@@ -279,7 +284,15 @@ def scaled_dot_product_attention(
         H_q, H_kv = q_in.size(1), k_in.size(1)
         if H_q == H_kv or enable_gqa:
             sm_scale = float(scale) if scale is not None else -1.0
-            if not (q_in.requires_grad or k_in.requires_grad or v_in.requires_grad):
+            if _is_compiling() and hasattr(torch.library, "custom_op"):
+                need_lse = bool(q_in.requires_grad or k_in.requires_grad or v_in.requires_grad)
+                out, _ = _dense_fwd_op(
+                    q_in, k_in, v_in,
+                    sm_scale, bool(is_causal), False,
+                    -1, -1, 0.0, None, float(dropout_p),
+                    0, 0, need_lse, 0, False,
+                )
+            elif not (q_in.requires_grad or k_in.requires_grad or v_in.requires_grad):
                 out, _ = _C.fwd(
                     q_in, k_in, v_in,
                     sm_scale, bool(is_causal), False,
@@ -332,7 +345,15 @@ def flash_attn_func(
         sm_scale = float(softmax_scale) if softmax_scale is not None else -1.0
         wl, wr = int(window_size[0]), int(window_size[1])
         want_lse = bool(return_attn_probs or return_softmax_lse)
-        if not (q.requires_grad or k.requires_grad or v.requires_grad):
+        if _is_compiling() and hasattr(torch.library, "custom_op") and s_aux is None and prefix_lens is None:
+            need_lse = bool(want_lse or q.requires_grad or k.requires_grad or v.requires_grad)
+            out, lse = _dense_fwd_op(
+                q, k, v,
+                sm_scale, bool(causal), True,
+                wl, wr, float(softcap), alibi_slopes, float(dropout_p),
+                0, 0, need_lse, int(num_splits), bool(deterministic),
+            )
+        elif not (q.requires_grad or k.requires_grad or v.requires_grad):
             out, lse = _C.fwd(
                 q, k, v,
                 sm_scale, bool(causal), True,
@@ -561,6 +582,195 @@ if hasattr(torch.library, "custom_op"):
             if return_lse else torch.empty((0,), device=q_nope.device, dtype=torch.float32)
         )
         return out, lse
+
+    # torch.compile(fullgraph=True) autograd ops for dense & varlen training.
+    @torch.library.custom_op("v100_flash_attn::dense_fwd", mutates_args=())
+    def _dense_fwd_op(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        softmax_scale: float,
+        is_causal: bool,
+        layout_bshd: bool,
+        window_size_left: int,
+        window_size_right: int,
+        softcap: float,
+        alibi_slopes: Optional[torch.Tensor],
+        dropout_p: float,
+        philox_seed: int,
+        philox_offset: int,
+        return_lse: bool,
+        num_splits: int,
+        deterministic: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return _C.fwd(
+            q, k, v, softmax_scale, is_causal, layout_bshd,
+            window_size_left, window_size_right, softcap, alibi_slopes,
+            dropout_p, philox_seed, philox_offset, return_lse, num_splits,
+        )
+
+    @_dense_fwd_op.register_fake
+    def _(
+        q, k, v, softmax_scale, is_causal, layout_bshd,
+        window_size_left, window_size_right, softcap, alibi_slopes,
+        dropout_p, philox_seed, philox_offset, return_lse, num_splits, deterministic,
+    ):
+        out = torch.empty_like(q)
+        B = q.size(0)
+        H_q = q.size(2) if layout_bshd else q.size(1)
+        N_q = q.size(1) if layout_bshd else q.size(2)
+        lse = (
+            torch.empty((B, H_q, N_q), device=q.device, dtype=torch.float32)
+            if return_lse else torch.empty((0,), device=q.device, dtype=torch.float32)
+        )
+        return out, lse
+
+    @torch.library.custom_op("v100_flash_attn::dense_bwd", mutates_args=())
+    def _dense_bwd_op(
+        dout: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        out: torch.Tensor,
+        lse: torch.Tensor,
+        softmax_scale: float,
+        is_causal: bool,
+        layout_bshd: bool,
+        window_size_left: int,
+        window_size_right: int,
+        softcap: float,
+        alibi_slopes: Optional[torch.Tensor],
+        dropout_p: float,
+        philox_seed: int,
+        philox_offset: int,
+        deterministic: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if dout.stride(-1) != 1:
+            dout = dout.contiguous()
+        use_fused = (
+            not deterministic
+            and not torch.are_deterministic_algorithms_enabled()
+            and os.getenv("V100_FA_FUSED_BWD") == "1"
+        )
+        bwd = _C.bwd_fused if use_fused else _C.bwd
+        return bwd(
+            dout, q, k, v, out, lse,
+            softmax_scale, is_causal, layout_bshd,
+            window_size_left, window_size_right, softcap,
+            alibi_slopes, dropout_p, philox_seed, philox_offset,
+        )
+
+    @_dense_bwd_op.register_fake
+    def _(
+        dout, q, k, v, out, lse, softmax_scale, is_causal, layout_bshd,
+        window_size_left, window_size_right, softcap, alibi_slopes,
+        dropout_p, philox_seed, philox_offset, deterministic,
+    ):
+        return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+
+    def _dense_setup_context(ctx, inputs, output):
+        (
+            q, k, v, softmax_scale, is_causal, layout_bshd,
+            window_size_left, window_size_right, softcap, alibi_slopes,
+            dropout_p, philox_seed, philox_offset, _return_lse, _num_splits, deterministic,
+        ) = inputs
+        out, lse = output
+        ctx.save_for_backward(q, k, v, out, lse, alibi_slopes)
+        ctx.softmax_scale = softmax_scale
+        ctx.is_causal = is_causal
+        ctx.layout_bshd = layout_bshd
+        ctx.window_size_left = window_size_left
+        ctx.window_size_right = window_size_right
+        ctx.softcap = softcap
+        ctx.dropout_p = dropout_p
+        ctx.philox_seed = philox_seed
+        ctx.philox_offset = philox_offset
+        ctx.deterministic = deterministic
+
+    def _dense_bwd_bridge(ctx, dout, _dlse):
+        q, k, v, out, lse, alibi_slopes = ctx.saved_tensors
+        dq, dk, dv = _dense_bwd_op(
+            dout, q, k, v, out, lse,
+            ctx.softmax_scale, ctx.is_causal, ctx.layout_bshd,
+            ctx.window_size_left, ctx.window_size_right, ctx.softcap,
+            alibi_slopes, ctx.dropout_p, ctx.philox_seed, ctx.philox_offset,
+            ctx.deterministic,
+        )
+        return (dq, dk, dv) + (None,) * 13
+
+    _dense_fwd_op.register_autograd(_dense_bwd_bridge, setup_context=_dense_setup_context)
+
+    @torch.library.custom_op("v100_flash_attn::varlen_bwd", mutates_args=())
+    def _varlen_bwd_op(
+        dout: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        out: torch.Tensor,
+        lse: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+        softmax_scale: float,
+        is_causal: bool,
+        window_size_left: int,
+        window_size_right: int,
+        softcap: float,
+        alibi_slopes: Optional[torch.Tensor],
+        dropout_p: float,
+        philox_seed: int,
+        philox_offset: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if dout.stride(-1) != 1:
+            dout = dout.contiguous()
+        return _C.varlen_bwd(
+            dout, q, k, v, out, lse,
+            cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+            softmax_scale, is_causal, window_size_left, window_size_right,
+            softcap, alibi_slopes, dropout_p, philox_seed, philox_offset,
+        )
+
+    @_varlen_bwd_op.register_fake
+    def _(
+        dout, q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k,
+        max_seqlen_q, max_seqlen_k, softmax_scale, is_causal,
+        window_size_left, window_size_right, softcap, alibi_slopes,
+        dropout_p, philox_seed, philox_offset,
+    ):
+        return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+
+    def _varlen_setup_context(ctx, inputs, output):
+        (
+            q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+            softmax_scale, is_causal, window_size_left, window_size_right,
+            softcap, alibi_slopes, dropout_p, philox_seed, philox_offset,
+            _return_lse, _bt, _seqk, _ks, _vs, _gm, _gt, _gc, _gn, _saux, _pref,
+        ) = inputs
+        out, lse = output
+        ctx.save_for_backward(q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, alibi_slopes)
+        ctx.max_seqlen_q = max_seqlen_q
+        ctx.max_seqlen_k = max_seqlen_k
+        ctx.softmax_scale = softmax_scale
+        ctx.is_causal = is_causal
+        ctx.window_size_left = window_size_left
+        ctx.window_size_right = window_size_right
+        ctx.softcap = softcap
+        ctx.dropout_p = dropout_p
+        ctx.philox_seed = philox_seed
+        ctx.philox_offset = philox_offset
+
+    def _varlen_bwd_bridge(ctx, dout, _dlse):
+        q, k, v, out, lse, cu_q, cu_k, alibi_slopes = ctx.saved_tensors
+        dq, dk, dv = _varlen_bwd_op(
+            dout, q, k, v, out, lse, cu_q, cu_k,
+            ctx.max_seqlen_q, ctx.max_seqlen_k, ctx.softmax_scale, ctx.is_causal,
+            ctx.window_size_left, ctx.window_size_right, ctx.softcap,
+            alibi_slopes, ctx.dropout_p, ctx.philox_seed, ctx.philox_offset,
+        )
+        return (dq, dk, dv) + (None,) * 24
+
+    _varlen_fwd_op.register_autograd(_varlen_bwd_bridge, setup_context=_varlen_setup_context)
 else:
     _varlen_graph_prep_op = _C.varlen_graph_prep
     _varlen_fwd_op = _C.varlen_fwd
@@ -624,20 +834,22 @@ def flash_attn_varlen_func(
         or graph_metadata is not None
         or s_aux is not None
         or prefix_lens is not None
+        or _is_compiling()
         or not (q.requires_grad or k.requires_grad or v.requires_grad)
     ):
         if (block_table is not None or graph_metadata is not None or s_aux is not None or prefix_lens is not None) and (
             q.requires_grad or k.requires_grad or v.requires_grad
         ):
             raise ValueError("Backward pass is not supported for paged, graph-safe, s_aux, or prefix_lens varlen attention")
+        need_lse = bool(want_lse or q.requires_grad or k.requires_grad or v.requires_grad)
         out, lse = _varlen_fwd_op(
             q, k, v,
             cu_seqlens_q, cu_seqlens_k,
             int(max_seqlen_q), int(max_seqlen_k),
             sm_scale, bool(causal),
             wl, wr, float(softcap), alibi_slopes, float(dropout_p),
-            random.getrandbits(63) if dropout_p > 0.0 else 0, 0,
-            want_lse, block_table, seqused_k, k_scale, v_scale,
+            0 if _is_compiling() else (random.getrandbits(63) if dropout_p > 0.0 else 0), 0,
+            need_lse, block_table, seqused_k, k_scale, v_scale,
             g_cu_m, g_tot, g_cnt, g_ns,
             s_aux, prefix_lens,
         )

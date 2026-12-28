@@ -27,7 +27,14 @@ if(V100_FA_BUILD_MLA)
     list(APPEND V100_FA_SOURCES csrc/mla.cu)
 endif()
 if(V100_FA_BUILD_BWD)
-    list(APPEND V100_FA_SOURCES csrc/v100_flash_attn_bwd_api.cu)
+    list(APPEND V100_FA_SOURCES
+        csrc/v100_flash_attn_bwd_api.cu
+        csrc/bwd_d64.cu
+        csrc/bwd_d128.cu
+    )
+    if(V100_FA_BUILD_D256)
+        list(APPEND V100_FA_SOURCES csrc/bwd_d256.cu)
+    endif()
 endif()
 
 add_library(v100_flash_attn SHARED ${V100_FA_SOURCES})

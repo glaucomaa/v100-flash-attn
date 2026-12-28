@@ -2,12 +2,11 @@
 
 #include "v100_flash_attn_api.h"
 #include "v100_ptx_utils.cuh"
-#include "v100_dense_bwd.cuh"
 
 namespace v100_fa {
 
 // Preprocess: Delta[b, h, i] = sum_d (O[i, d] * dO[i, d]).
-__global__ void flash_attn_bwd_preprocess_kernel(const FlashAttnBwdParams p) {
+static __global__ void flash_attn_bwd_preprocess_kernel(const FlashAttnBwdParams p) {
     const int lane = threadIdx.x & 31;
     const int first = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int bh = blockIdx.y;
@@ -916,21 +915,19 @@ inline cudaError_t dispatch_bwd_causal(const FlashAttnBwdParams& p, cudaStream_t
     return cudaGetLastError();
 }
 
-inline cudaError_t launch_flash_attn_bwd_sm70(const FlashAttnBwdParams& p, cudaStream_t stream = 0) {
-    const bool has_feat = (p.window_size_left >= 0) ||
-                          (!p.is_causal && p.window_size_right >= 0) ||
-                          (p.softcap > 0.0f) ||
-                          (p.alibi_slopes != nullptr) ||
-                          (p.dropout_p > 0.0f);
-
-    if (!has_feat && dense_bwd::eligible(p)) return dense_bwd::launch(p, stream);
+inline cudaError_t launch_flash_attn_bwd_d64_sm70(const FlashAttnBwdParams& p, bool has_feat, cudaStream_t stream = 0) {
     if (p.D == 32) {
         return has_feat ? dispatch_bwd_causal<32, 32, 4, true, true>(p, stream)
                         : dispatch_bwd_causal<32, 32, 4, true, false>(p, stream);
     } else if (p.D == 64) {
         return has_feat ? dispatch_bwd_causal<64, 32, 4, true, true>(p, stream)
                         : dispatch_bwd_causal<64, 16, 4, true, false>(p, stream);
-    } else if (p.D == 80) {
+    }
+    return cudaErrorNotSupported;
+}
+
+inline cudaError_t launch_flash_attn_bwd_d128_sm70(const FlashAttnBwdParams& p, bool has_feat, cudaStream_t stream = 0) {
+    if (p.D == 80) {
         return has_feat ? dispatch_bwd_causal<80, 32, 4, true, true>(p, stream)
                         : dispatch_bwd_causal<80, 32, 4, true, false>(p, stream);
     } else if (p.D == 96) {
@@ -942,7 +939,12 @@ inline cudaError_t launch_flash_attn_bwd_sm70(const FlashAttnBwdParams& p, cudaS
     } else if (p.D > 64 && p.D < 128 && (p.D % 8 == 0)) {
         return has_feat ? dispatch_bwd_causal<128, 32, 4, false, true>(p, stream)
                         : dispatch_bwd_causal<128, 32, 4, false, false>(p, stream);
-    } else if (p.D == 256) {
+    }
+    return cudaErrorNotSupported;
+}
+
+inline cudaError_t launch_flash_attn_bwd_d256_sm70(const FlashAttnBwdParams& p, bool has_feat, cudaStream_t stream = 0) {
+    if (p.D == 256) {
         return has_feat ? dispatch_bwd_causal<256, 16, 4, true, true>(p, stream)
                         : dispatch_bwd_causal<256, 16, 4, true, false>(p, stream);
     }
@@ -952,7 +954,7 @@ inline cudaError_t launch_flash_attn_bwd_sm70(const FlashAttnBwdParams& p, cudaS
 // Optional multi-tile fusion. The unwritten tail of dQ is the only
 // accumulator storage. Use stream order to finish each prefix before the
 // next launch overwrites that storage. Never alias inputs or saved tensors.
-__global__ void finish_dq(const float* src, __half* dst, int64_t n, float scale) {
+static __global__ void finish_dq(const float* src, __half* dst, int64_t n, float scale) {
     int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __float2half(src[i] * scale);
 }
@@ -985,7 +987,7 @@ inline cudaError_t launch_fused_prefix(FlashAttnBwdParams p, cudaStream_t stream
         p.dQ += n; p.dK += batches*p.dk_stride_b; p.dV += batches*p.dv_stride_b;
         p.L += batches*p.l_stride_b; p.Delta += batches*p.l_stride_b;
     }
-    return launch_flash_attn_bwd_sm70(p, stream);
+    return run_flash_attn_bwd_sm70(p, stream);
 }
 
 } // namespace v100_fa

@@ -244,6 +244,11 @@ cudaError_t decode_append_one(const FlashAttnFwdParams& p, const CacheAppendPara
 cudaError_t append_cache(const CacheAppendParams& p, cudaStream_t stream);
 
 cudaError_t run_flash_attn_bwd_sm70(const FlashAttnBwdParams& p, cudaStream_t stream = 0);
+cudaError_t run_flash_attn_bwd_d64_sm70(const FlashAttnBwdParams& p, bool has_feat, cudaStream_t stream = 0);
+cudaError_t run_flash_attn_bwd_d128_sm70(const FlashAttnBwdParams& p, bool has_feat, cudaStream_t stream = 0);
+cudaError_t run_flash_attn_bwd_d256_sm70(const FlashAttnBwdParams& p, bool has_feat, cudaStream_t stream = 0);
+cudaError_t run_fused_bwd_d64_sm70(const FlashAttnBwdParams& p, cudaStream_t stream = 0);
+cudaError_t run_fused_bwd_d128_sm70(const FlashAttnBwdParams& p, cudaStream_t stream = 0);
 
 cudaError_t run_fused_bwd_sm70(const FlashAttnBwdParams& p, cudaStream_t stream);
 
