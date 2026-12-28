@@ -28,6 +28,10 @@ static bool is_supported_dim(int D) {
 #define V100_FA_BUILD_BWD 1
 #endif
 
+#ifndef V100_FA_BUILD_MLA
+#define V100_FA_BUILD_MLA 1
+#endif
+
 // Default decode scratch budget is 0 B unless set at build time
 // (V100_FA_DECODE_SPLITK=1 or V100_FA_DECODE_SPLIT_BYTES) or runtime (V100_FA_SPLIT_BYTES).
 #ifndef V100_FA_DECODE_SPLITK
@@ -956,6 +960,185 @@ static torch::Tensor dense_train(const torch::Tensor& q, const torch::Tensor& k,
     return DenseAttention::apply(q,k,v,scale,causal,bshd);
 }
 
+// Asymmetric MLA Prefill (D_QK=192, D_V=128): dense BSHD [B, N, H, D] or varlen [total, H, D].
+std::tuple<torch::Tensor, torch::Tensor> v100_mla_prefill(
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& v,
+    double softmax_scale,
+    bool is_causal,
+    bool return_lse,
+    c10::optional<torch::Tensor> cu_seqlens_q_ = c10::nullopt,
+    c10::optional<torch::Tensor> cu_seqlens_k_ = c10::nullopt,
+    int max_seqlen_q = 0,
+    int max_seqlen_k = 0
+) {
+#if V100_FA_BUILD_MLA
+    const bool is_varlen = cu_seqlens_q_.has_value() && cu_seqlens_q_->defined();
+    TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda() &&
+                q.scalar_type() == torch::kHalf && k.scalar_type() == torch::kHalf && v.scalar_type() == torch::kHalf,
+                "MLA prefill expects CUDA FP16 Q, K, V");
+    const c10::cuda::CUDAGuard device_guard(q.device());
+
+    v100_fa::MLAPrefillParams p{};
+    torch::Tensor out, lse, cu_q, cu_k;
+    if (is_varlen) {
+        TORCH_CHECK(q.dim() == 3 && k.dim() == 3 && v.dim() == 3 &&
+                    q.stride(2) == 1 && k.stride(2) == 1 && v.stride(2) == 1 &&
+                    q.size(2) == 192 && k.size(2) == 192 && v.size(2) == 128 &&
+                    k.size(0) == v.size(0) && k.size(1) == v.size(1) &&
+                    cu_seqlens_k_.has_value() && cu_seqlens_k_->defined(),
+                    "Varlen MLA prefill expects 3D [total, H, 192/192/128] and cu_seqlens_q/k");
+        cu_q = ensure_i32_contig(*cu_seqlens_q_);
+        cu_k = ensure_i32_contig(*cu_seqlens_k_);
+        p.B = cu_q.size(0) - 1;
+        p.H_q = q.size(1); p.H_kv = k.size(1);
+        p.N_q = max_seqlen_q; p.N_kv = max_seqlen_k;
+        p.D_qk = 192; p.D_v = 128;
+        out = torch::empty({q.size(0), p.H_q, 128}, q.options());
+        p.q_stride_n = q.stride(0); p.q_stride_h = q.stride(1);
+        p.k_stride_n = k.stride(0); p.k_stride_h = k.stride(1);
+        p.v_stride_n = v.stride(0); p.v_stride_h = v.stride(1);
+        p.o_stride_n = out.stride(0); p.o_stride_h = out.stride(1);
+        p.cu_seqlens_q = cu_q.data_ptr<int32_t>();
+        p.cu_seqlens_k = cu_k.data_ptr<int32_t>();
+        if (return_lse) {
+            lse = torch::empty({q.size(0), p.H_q}, q.options().dtype(torch::kFloat32));
+            p.L = lse.data_ptr<float>();
+            p.l_stride_n = lse.stride(0); p.l_stride_h = lse.stride(1);
+        } else {
+            lse = torch::empty({0}, q.options().dtype(torch::kFloat32));
+        }
+    } else {
+        TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4 &&
+                    q.stride(3) == 1 && k.stride(3) == 1 && v.stride(3) == 1 &&
+                    q.size(3) == 192 && k.size(3) == 192 && v.size(3) == 128 &&
+                    q.size(0) == k.size(0) && k.size(0) == v.size(0) &&
+                    k.size(1) == v.size(1) && k.size(2) == v.size(2),
+                    "Dense MLA prefill expects 4D BSHD [B, N, H, 192/192/128]");
+        p.B = q.size(0); p.N_q = q.size(1); p.H_q = q.size(2);
+        p.N_kv = k.size(1); p.H_kv = k.size(2);
+        p.D_qk = 192; p.D_v = 128;
+        out = torch::empty({p.B, p.N_q, p.H_q, 128}, q.options());
+        p.q_stride_b = q.stride(0); p.q_stride_n = q.stride(1); p.q_stride_h = q.stride(2);
+        p.k_stride_b = k.stride(0); p.k_stride_n = k.stride(1); p.k_stride_h = k.stride(2);
+        p.v_stride_b = v.stride(0); p.v_stride_n = v.stride(1); p.v_stride_h = v.stride(2);
+        p.o_stride_b = out.stride(0); p.o_stride_n = out.stride(1); p.o_stride_h = out.stride(2);
+        if (return_lse) {
+            lse = torch::empty({p.B, p.H_q, p.N_q}, q.options().dtype(torch::kFloat32));
+            p.L = lse.data_ptr<float>();
+            p.l_stride_b = lse.stride(0); p.l_stride_h = lse.stride(1); p.l_stride_n = lse.stride(2);
+        } else {
+            lse = torch::empty({0}, q.options().dtype(torch::kFloat32));
+        }
+    }
+    TORCH_CHECK(p.H_kv > 0 && p.H_q % p.H_kv == 0, "H_q must be divisible by H_kv");
+    p.Q = reinterpret_cast<const __half*>(q.data_ptr<at::Half>());
+    p.K = reinterpret_cast<const __half*>(k.data_ptr<at::Half>());
+    p.V = reinterpret_cast<const __half*>(v.data_ptr<at::Half>());
+    p.O = reinterpret_cast<__half*>(out.data_ptr<at::Half>());
+    p.softmax_scale = (softmax_scale > 0.0) ? (float)softmax_scale : (1.0f / std::sqrt(192.0f));
+    p.is_causal = is_causal;
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    cudaError_t err = v100_fa::run_mla_prefill_sm70(p, stream);
+    TORCH_CHECK(err == cudaSuccess, "v100_mla_prefill CUDA error: ", cudaGetErrorString(err));
+    return {out, lse};
+#else
+    TORCH_CHECK(false, "MLA kernels disabled at build time (V100_FA_BUILD_MLA=0)");
+    return {torch::empty({0}), torch::empty({0})};
+#endif
+}
+
+// Absorbed MLA Decode (D_QK=576=512+64, D_V=512, H_kv=1 MQA, paged KV-cache).
+std::tuple<torch::Tensor, torch::Tensor> v100_mla_decode(
+    const torch::Tensor& q_nope,
+    const torch::Tensor& q_pe,
+    const torch::Tensor& kv_c_cache,
+    const torch::Tensor& k_pe_cache,
+    const torch::Tensor& block_table,
+    const torch::Tensor& cache_seqlens,
+    double softmax_scale,
+    bool return_lse,
+    int num_splits_override
+) {
+#if V100_FA_BUILD_MLA
+    TORCH_CHECK(q_nope.is_cuda() && q_pe.is_cuda() && kv_c_cache.is_cuda() && k_pe_cache.is_cuda() &&
+                q_nope.scalar_type() == torch::kHalf && q_pe.scalar_type() == torch::kHalf &&
+                kv_c_cache.scalar_type() == torch::kHalf && k_pe_cache.scalar_type() == torch::kHalf,
+                "MLA decode expects CUDA FP16 tensors");
+    TORCH_CHECK(q_nope.dim() == 3 && q_pe.dim() == 3 &&
+                q_nope.size(0) == q_pe.size(0) && q_nope.size(1) == q_pe.size(1) &&
+                q_nope.size(2) == 512 && q_pe.size(2) == 64 &&
+                q_nope.stride(2) == 1 && q_pe.stride(2) == 1,
+                "MLA decode expects q_nope [B, H_q, 512] and q_pe [B, H_q, 64]");
+    TORCH_CHECK(kv_c_cache.dim() == 3 && k_pe_cache.dim() == 3 &&
+                kv_c_cache.size(0) == k_pe_cache.size(0) && kv_c_cache.size(1) == k_pe_cache.size(1) &&
+                kv_c_cache.size(2) == 512 && k_pe_cache.size(2) == 64 &&
+                kv_c_cache.stride(2) == 1 && k_pe_cache.stride(2) == 1,
+                "MLA decode expects kv_c_cache [blocks, page, 512] and k_pe_cache [blocks, page, 64]");
+    const c10::cuda::CUDAGuard device_guard(q_nope.device());
+
+    int B = q_nope.size(0), H_q = q_nope.size(1);
+    auto bt = ensure_i32_contig(block_table);
+    auto csl = ensure_i32_contig(cache_seqlens);
+    TORCH_CHECK(bt.dim() == 2 && bt.size(0) >= B && csl.numel() >= B, "Invalid block_table or cache_seqlens");
+
+    torch::Tensor out = torch::empty({B, H_q, 512}, q_nope.options());
+    torch::Tensor lse = return_lse
+        ? torch::empty({B, H_q}, q_nope.options().dtype(torch::kFloat32))
+        : torch::empty({0}, q_nope.options().dtype(torch::kFloat32));
+
+    v100_fa::MLADecodeParams p{};
+    p.Q_nope = reinterpret_cast<const __half*>(q_nope.data_ptr<at::Half>());
+    p.Q_pe   = reinterpret_cast<const __half*>(q_pe.data_ptr<at::Half>());
+    p.KV_c_cache = reinterpret_cast<const __half*>(kv_c_cache.data_ptr<at::Half>());
+    p.K_pe_cache = reinterpret_cast<const __half*>(k_pe_cache.data_ptr<at::Half>());
+    p.O = reinterpret_cast<__half*>(out.data_ptr<at::Half>());
+    p.L = return_lse ? lse.data_ptr<float>() : nullptr;
+    p.block_table = bt.data_ptr<int32_t>();
+    p.cache_seqlens = csl.data_ptr<int32_t>();
+    p.B = B; p.H_q = H_q; p.D_nope = 512; p.D_pe = 64;
+    p.page_block_size = kv_c_cache.size(1);
+    p.block_table_stride_b = bt.stride(0);
+    p.qn_stride_b = q_nope.stride(0); p.qn_stride_h = q_nope.stride(1);
+    p.qp_stride_b = q_pe.stride(0);   p.qp_stride_h = q_pe.stride(1);
+    p.kvc_stride_block = kv_c_cache.stride(0); p.kvc_stride_n = kv_c_cache.stride(1);
+    p.kpe_stride_block = k_pe_cache.stride(0); p.kpe_stride_n = k_pe_cache.stride(1);
+    p.o_stride_b = out.stride(0); p.o_stride_h = out.stride(1);
+    p.softmax_scale = (softmax_scale > 0.0) ? (float)softmax_scale : (1.0f / std::sqrt(192.0f));
+
+    int num_splits = num_splits_override;
+    if (num_splits <= 0) {
+        int base_ctas = B * ((H_q + 15) / 16);
+        int max_kv_cap = (int)(bt.size(1) * p.page_block_size);
+        int max_useful = std::max(1, max_kv_cap / 64);
+        num_splits = std::min(32, std::min(max_useful, std::max(1, (80 + base_ctas - 1) / base_ctas)));
+    }
+    num_splits = std::max(1, std::min(64, num_splits));
+
+    torch::Tensor scratch;
+    float* o_part = nullptr;
+    float* lse_part = nullptr;
+    if (num_splits > 1) {
+        int64_t rows = (int64_t)B * H_q * num_splits;
+        int64_t o_elems = rows * 512;
+        int64_t lse_off = (o_elems + 63) & ~int64_t(63);
+        scratch = torch::empty({lse_off + rows}, q_nope.options().dtype(torch::kFloat32));
+        o_part = scratch.data_ptr<float>();
+        lse_part = o_part + lse_off;
+    }
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    cudaError_t err = v100_fa::run_mla_decode_sm70(p, o_part, lse_part, num_splits, stream);
+    TORCH_CHECK(err == cudaSuccess, "v100_mla_decode CUDA error: ", cudaGetErrorString(err));
+    return {out, lse};
+#else
+    TORCH_CHECK(false, "MLA kernels disabled at build time (V100_FA_BUILD_MLA=0)");
+    return {torch::empty({0}), torch::empty({0})};
+#endif
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("dense_train", &dense_train, pybind11::call_guard<pybind11::gil_scoped_release>());
     m.def("kvcache_append_fwd", &v100_kvcache_append_fwd,
@@ -1014,4 +1197,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("bwd_fused",   &v100_bwd<true>);
     m.def("bwd",         &v100_bwd<false>,         "V100 SM_70 FlashAttention-2/3 backward");
     m.def("varlen_bwd",  &v100_varlen_bwd,  "V100 SM_70 FlashAttention-2/3 varlen backward");
+    m.def("mla_prefill", &v100_mla_prefill, "V100 SM_70 DeepSeek MLA asymmetric prefill (192/128)",
+          pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("v"),
+          pybind11::arg("softmax_scale"), pybind11::arg("is_causal"), pybind11::arg("return_lse"),
+          pybind11::arg("cu_seqlens_q") = c10::nullopt, pybind11::arg("cu_seqlens_k") = c10::nullopt,
+          pybind11::arg("max_seqlen_q") = 0, pybind11::arg("max_seqlen_k") = 0);
+    m.def("mla_decode",  &v100_mla_decode,  "V100 SM_70 DeepSeek MLA absorbed decode (576/512, MQA)",
+          pybind11::arg("q_nope"), pybind11::arg("q_pe"),
+          pybind11::arg("kv_c_cache"), pybind11::arg("k_pe_cache"),
+          pybind11::arg("block_table"), pybind11::arg("cache_seqlens"),
+          pybind11::arg("softmax_scale"), pybind11::arg("return_lse"),
+          pybind11::arg("num_splits_override") = 0);
 }

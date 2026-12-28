@@ -141,6 +141,55 @@ struct FlashAttnBwdParams {
     const int32_t* __restrict__ cu_seqlens_k;
 };
 
+struct MLAPrefillParams {
+    const __half* __restrict__ Q; // [B, N_q, H_q, 192] or [total_q, H_q, 192]
+    const __half* __restrict__ K; // [B, N_kv, H_kv, 192] or [total_k, H_kv, 192]
+    const __half* __restrict__ V; // [B, N_kv, H_kv, 128] or [total_k, H_kv, 128]
+    __half* __restrict__ O;       // [B, N_q, H_q, 128] or [total_q, H_q, 128]
+    float* __restrict__ L;        // optional [B, H_q, N_q] or [total_q, H_q]
+
+    int B, H_q, H_kv, N_q, N_kv, D_qk, D_v;
+    int64_t q_stride_b, q_stride_h, q_stride_n;
+    int64_t k_stride_b, k_stride_h, k_stride_n;
+    int64_t v_stride_b, v_stride_h, v_stride_n;
+    int64_t o_stride_b, o_stride_h, o_stride_n;
+    int64_t l_stride_b, l_stride_h, l_stride_n;
+
+    float softmax_scale;
+    bool is_causal;
+    const int32_t* __restrict__ cu_seqlens_q;
+    const int32_t* __restrict__ cu_seqlens_k;
+};
+
+struct MLADecodeParams {
+    const __half* __restrict__ Q_nope;     // [B, H_q, 512]
+    const __half* __restrict__ Q_pe;       // [B, H_q, 64]
+    const __half* __restrict__ KV_c_cache; // [num_blocks, page_size, 512]
+    const __half* __restrict__ K_pe_cache; // [num_blocks, page_size, 64]
+    __half* __restrict__ O;                // [B, H_q, 512]
+    float* __restrict__ L;                 // optional [B, H_q]
+
+    const int32_t* __restrict__ block_table;
+    const int32_t* __restrict__ cache_seqlens;
+    int B, H_q, D_nope, D_pe, page_block_size;
+    int64_t block_table_stride_b;
+    int64_t qn_stride_b, qn_stride_h;
+    int64_t qp_stride_b, qp_stride_h;
+    int64_t kvc_stride_block, kvc_stride_n;
+    int64_t kpe_stride_block, kpe_stride_n;
+    int64_t o_stride_b, o_stride_h;
+    float softmax_scale;
+};
+
+cudaError_t run_mla_prefill_sm70(const MLAPrefillParams& p, cudaStream_t stream = 0);
+cudaError_t run_mla_decode_sm70(
+    const MLADecodeParams& p,
+    float* O_partial,
+    float* LSE_partial,
+    int num_splits,
+    cudaStream_t stream = 0
+);
+
 cudaError_t run_flash_attn_fwd_sm70(const FlashAttnFwdParams& p, cudaStream_t stream = 0);
 cudaError_t run_flash_attn_fwd_d64_sm70(const FlashAttnFwdParams& p, cudaStream_t stream = 0);
 cudaError_t run_flash_attn_fwd_d128_sm70(const FlashAttnFwdParams& p, cudaStream_t stream = 0);

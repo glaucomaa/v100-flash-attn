@@ -170,9 +170,59 @@ def run_decode_and_quant(warmup: int, iters: int):
         _print_row("decode FP8   B4 H32/8 N4096", f8_ms, r_ms, 0.0, gbps_f8, f8_vram, err_f8)
 
 
+def run_mla(warmup: int, iters: int):
+    device = "cuda"
+    # 1. MLA Asymmetric Prefill (192/128, DeepSeek-V2/V3)
+    B, N, Hq, Hkv = 2, 1024, 16, 16
+    q = torch.randn(B, N, Hq, 192, dtype=torch.float16, device=device) * 0.5
+    k = torch.randn(B, N, Hkv, 192, dtype=torch.float16, device=device) * 0.5
+    v = torch.randn(B, N, Hkv, 128, dtype=torch.float16, device=device) * 0.5
+    v_ms, vram, out = _bench_cuda(lambda: v100.flash_attn_mla_prefill(q, k, v, causal=True), warmup, iters)
+
+    def ref_mla_pref():
+        qf = q.float().transpose(1, 2)
+        kf = k.float().transpose(1, 2)
+        vf = v.float().transpose(1, 2)
+        s = torch.matmul(qf, kf.transpose(-2, -1)) / math.sqrt(192.0)
+        m = torch.triu(torch.ones((N, N), dtype=torch.bool, device=device), diagonal=1)
+        s = s.masked_fill(m, float("-inf"))
+        return torch.matmul(torch.softmax(s, dim=-1), vf).transpose(1, 2).to(torch.float16)
+
+    r_ms, _, ref = _bench_cuda(ref_mla_pref, warmup, max(5, iters // 5))
+    err = (out - ref).abs().max().item()
+    flops = 0.5 * 2.0 * B * Hq * N * N * (192 + 128)
+    _print_row("MLA prefill 192/128 B2 H16 N1K", v_ms, r_ms, flops / (v_ms * 1e9), 0.0, vram, err)
+
+    # 2. Absorbed MLA Decode (576/512, H_kv=1 MQA, DeepSeek-V3 H_q=128)
+    B, Hq, Nk, bs = 1, 128, 4096, 16
+    nb = B * (Nk // bs)
+    qn = torch.randn(B, Hq, 512, dtype=torch.float16, device=device) * 0.2
+    qp = torch.randn(B, Hq, 64, dtype=torch.float16, device=device) * 0.2
+    kvc = torch.randn(nb, bs, 512, dtype=torch.float16, device=device) * 0.2
+    kpe = torch.randn(nb, bs, 64, dtype=torch.float16, device=device) * 0.2
+    bt = torch.arange(nb, dtype=torch.int32, device=device).view(B, Nk // bs)
+    csl = torch.full((B,), Nk, dtype=torch.int32, device=device)
+    d_ms, dvram, out_d = _bench_cuda(
+        lambda: v100.flash_attn_mla_decode(qn, qp, kvc, kpe, bt, csl), warmup, iters
+    )
+
+    kvc_flat = kvc.view(B, Nk, 512)
+    kpe_flat = kpe.view(B, Nk, 64)
+
+    def ref_mla_dec():
+        s = (torch.matmul(qn.float(), kvc_flat.float().transpose(-2, -1)) +
+             torch.matmul(qp.float(), kpe_flat.float().transpose(-2, -1))) / math.sqrt(192.0)
+        return torch.matmul(torch.softmax(s, dim=-1), kvc_flat.float()).to(torch.float16)
+
+    rd_ms, _, ref_d = _bench_cuda(ref_mla_dec, warmup, max(5, iters // 5))
+    err_d = (out_d - ref_d).abs().max().item()
+    bytes_d = float(B * (Nk * (512 + 64) * 2 + Hq * (576 + 512) * 2))
+    _print_row("MLA decode  576/512 B1 H128 4K", d_ms, rd_ms, 0.0, bytes_d / (d_ms * 1e6), dvram, err_d)
+
+
 def main():
     parser = argparse.ArgumentParser(description="v100_flash_attn built-in benchmark CLI")
-    parser.add_argument("--suite", choices=["all", "prefill", "varlen", "decode"], default="all")
+    parser.add_argument("--suite", choices=["all", "prefill", "varlen", "decode", "mla"], default="all")
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--iters", type=int, default=50)
     args = parser.parse_args()
@@ -188,6 +238,8 @@ def main():
             run_varlen_and_paged(args.warmup, args.iters)
         if args.suite in ("all", "decode"):
             run_decode_and_quant(args.warmup, args.iters)
+        if args.suite in ("all", "mla"):
+            run_mla(args.warmup, args.iters)
 
 
 if __name__ == "__main__":

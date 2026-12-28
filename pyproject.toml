@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61", "wheel", "torch"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "v100-flash-attn"
+version = "0.3.0"
+description = "Volta SM_70 HMMA.884 FlashAttention, FlashDecoding, MLA, quantized KV-cache, and deterministic backward"
+readme = "README.md"
+requires-python = ">=3.10"
+
+[project.entry-points."vllm.general_plugins"]
+v100_flash_attn = "v100_flash_attn.vllm_plugin:register"

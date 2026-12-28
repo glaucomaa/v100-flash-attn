@@ -14,7 +14,7 @@ __pycache__/
 .pytest_cache/
 
 # Local third-party clones & raw benchmark logs
-integrations/
+/integrations/
 benchmarks/results/
 
 # OS / Editor

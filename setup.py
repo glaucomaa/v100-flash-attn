@@ -7,7 +7,7 @@ os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "7.0")
 
 build_bwd  = os.environ.get("V100_FA_BUILD_BWD", "1") != "0"
 build_d256 = os.environ.get("V100_FA_BUILD_D256", "1") != "0"
-build_mla  = os.environ.get("V100_FA_BUILD_MLA", "0") == "1"
+build_mla  = os.environ.get("V100_FA_BUILD_MLA", "1") != "0"
 
 cxx_flags = [
     "-O3",
@@ -44,14 +44,21 @@ sources = [
 ]
 if build_d256:
     sources.append("csrc/fwd_d256.cu")
+if build_mla:
+    sources.append("csrc/mla.cu")
 if build_bwd:
     sources.append("csrc/v100_flash_attn_bwd_api.cu")
 
 setup(
     name="v100_flash_attn",
     version="0.3.0",
-    description="Volta SM_70 HMMA.884 FlashAttention, FlashDecoding, quantized KV-cache, and deterministic backward",
+    description="Volta SM_70 HMMA.884 FlashAttention, FlashDecoding, MLA, quantized KV-cache, and deterministic backward",
     packages=find_packages(),
+    entry_points={
+        "vllm.general_plugins": [
+            "v100_flash_attn = v100_flash_attn.vllm_plugin:register",
+        ],
+    },
     ext_modules=[
         CUDAExtension(
             name="v100_flash_attn._C",

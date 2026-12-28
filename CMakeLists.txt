@@ -10,6 +10,7 @@ find_package(CUDAToolkit REQUIRED)
 
 option(V100_FA_BUILD_BWD "Build backward pass kernels" ON)
 option(V100_FA_BUILD_D256 "Build D > 128 (160/192/256) forward kernels" ON)
+option(V100_FA_BUILD_MLA "Build DeepSeek MLA prefill/decode kernels" ON)
 
 set(V100_FA_SOURCES
     csrc/v100_flash_attn_fwd_api.cu
@@ -22,6 +23,9 @@ set(V100_FA_SOURCES
 if(V100_FA_BUILD_D256)
     list(APPEND V100_FA_SOURCES csrc/fwd_d256.cu)
 endif()
+if(V100_FA_BUILD_MLA)
+    list(APPEND V100_FA_SOURCES csrc/mla.cu)
+endif()
 if(V100_FA_BUILD_BWD)
     list(APPEND V100_FA_SOURCES csrc/v100_flash_attn_bwd_api.cu)
 endif()
@@ -31,6 +35,7 @@ add_library(v100_flash_attn SHARED ${V100_FA_SOURCES})
 target_compile_definitions(v100_flash_attn PRIVATE
     V100_FA_BUILD_BWD=$<IF:$<BOOL:${V100_FA_BUILD_BWD}>,1,0>
     V100_FA_BUILD_D256=$<IF:$<BOOL:${V100_FA_BUILD_D256}>,1,0>
+    V100_FA_BUILD_MLA=$<IF:$<BOOL:${V100_FA_BUILD_MLA}>,1,0>
 )
 
 target_include_directories(v100_flash_attn PUBLIC csrc)

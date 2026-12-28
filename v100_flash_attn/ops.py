@@ -501,10 +501,72 @@ if hasattr(torch.library, "custom_op"):
             if return_lse else torch.empty((0,), device=q.device, dtype=torch.float32)
         )
         return out, lse
+
+    @torch.library.custom_op("v100_flash_attn::mla_prefill", mutates_args=())
+    def _mla_prefill_op(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        softmax_scale: float,
+        is_causal: bool,
+        return_lse: bool,
+        cu_seqlens_q: Optional[torch.Tensor],
+        cu_seqlens_k: Optional[torch.Tensor],
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return _C.mla_prefill(
+            q, k, v, softmax_scale, is_causal, return_lse,
+            cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+        )
+
+    @_mla_prefill_op.register_fake
+    def _(q, k, v, softmax_scale, is_causal, return_lse, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k):
+        if cu_seqlens_q is not None:
+            out = torch.empty((q.size(0), q.size(1), 128), device=q.device, dtype=q.dtype)
+            lse = (
+                torch.empty((q.size(0), q.size(1)), device=q.device, dtype=torch.float32)
+                if return_lse else torch.empty((0,), device=q.device, dtype=torch.float32)
+            )
+        else:
+            out = torch.empty((q.size(0), q.size(1), q.size(2), 128), device=q.device, dtype=q.dtype)
+            lse = (
+                torch.empty((q.size(0), q.size(2), q.size(1)), device=q.device, dtype=torch.float32)
+                if return_lse else torch.empty((0,), device=q.device, dtype=torch.float32)
+            )
+        return out, lse
+
+    @torch.library.custom_op("v100_flash_attn::mla_decode", mutates_args=())
+    def _mla_decode_op(
+        q_nope: torch.Tensor,
+        q_pe: torch.Tensor,
+        kv_c_cache: torch.Tensor,
+        k_pe_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+        softmax_scale: float,
+        return_lse: bool,
+        num_splits: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return _C.mla_decode(
+            q_nope, q_pe, kv_c_cache, k_pe_cache, block_table, cache_seqlens,
+            softmax_scale, return_lse, num_splits,
+        )
+
+    @_mla_decode_op.register_fake
+    def _(q_nope, q_pe, kv_c_cache, k_pe_cache, block_table, cache_seqlens, softmax_scale, return_lse, num_splits):
+        out = torch.empty((q_nope.size(0), q_nope.size(1), 512), device=q_nope.device, dtype=q_nope.dtype)
+        lse = (
+            torch.empty((q_nope.size(0), q_nope.size(1)), device=q_nope.device, dtype=torch.float32)
+            if return_lse else torch.empty((0,), device=q_nope.device, dtype=torch.float32)
+        )
+        return out, lse
 else:
     _varlen_graph_prep_op = _C.varlen_graph_prep
     _varlen_fwd_op = _C.varlen_fwd
     _kvcache_fwd_op = _C.kvcache_fwd
+    _mla_prefill_op = _C.mla_prefill
+    _mla_decode_op = _C.mla_decode
 
 
 def flash_attn_varlen_graph_prep(
@@ -682,6 +744,58 @@ def flash_attn_with_kvcache(
     if return_softmax_lse:
         return out, lse
     return out
+
+
+# DeepSeek MLA asymmetric prefill (D_QK=192, D_V=128).
+def flash_attn_mla_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    softmax_scale: Optional[float] = None,
+    causal: bool = True,
+    return_softmax_lse: bool = False,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    cu_seqlens_k: Optional[torch.Tensor] = None,
+    max_seqlen_q: int = 0,
+    max_seqlen_k: int = 0,
+):
+    sm_scale = float(softmax_scale) if softmax_scale is not None else -1.0
+    out, lse = _mla_prefill_op(
+        q, k, v, sm_scale, bool(causal), bool(return_softmax_lse),
+        cu_seqlens_q, cu_seqlens_k, int(max_seqlen_q), int(max_seqlen_k),
+    )
+    return (out, lse) if return_softmax_lse else out
+
+
+# DeepSeek absorbed MLA decode (D_QK=576=512+64, D_V=512, H_kv=1 MQA, paged KV-cache).
+def flash_attn_mla_decode(
+    q_nope: torch.Tensor,
+    q_pe: Optional[torch.Tensor],
+    kv_c_cache: torch.Tensor,
+    k_pe_cache: Optional[torch.Tensor],
+    block_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    softmax_scale: Optional[float] = None,
+    return_softmax_lse: bool = False,
+    num_splits: int = 0,
+):
+    """Accepts either split (q_nope [B,H,512], q_pe [B,H,64]) or concatenated q [B,H,576] (with q_pe=None)."""
+    if q_pe is None:
+        if q_nope.size(-1) != 576:
+            raise ValueError(f"Expected concatenated q last dim 576 when q_pe is None, got {q_nope.size(-1)}")
+        q_pe = q_nope[..., 512:]
+        q_nope = q_nope[..., :512]
+    if k_pe_cache is None:
+        if kv_c_cache.size(-1) != 576:
+            raise ValueError(f"Expected concatenated kv_cache last dim 576 when k_pe_cache is None, got {kv_c_cache.size(-1)}")
+        k_pe_cache = kv_c_cache[..., 512:]
+        kv_c_cache = kv_c_cache[..., :512]
+    sm_scale = float(softmax_scale) if softmax_scale is not None else -1.0
+    out, lse = _mla_decode_op(
+        q_nope, q_pe, kv_c_cache, k_pe_cache, block_table, cache_seqlens,
+        sm_scale, bool(return_softmax_lse), int(num_splits),
+    )
+    return (out, lse) if return_softmax_lse else out
 
 
 # xFormers drop-in (BMHK).
