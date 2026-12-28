@@ -1,7 +1,9 @@
 #pragma once
 
 #include "v100_flash_attn_fwd.cuh"
+#ifndef V100_FA_NO_HMMA_DECODE
 #include "v100_flash_decoding_hmma.cuh"
+#endif
 #include "v100_ptx_utils.cuh"
 
 namespace v100_fa {
@@ -9,7 +11,7 @@ namespace v100_fa {
 // Sub-warp 128-bit LDG GQA split-K decode: one CTA serves G=H_q/H_kv query heads,
 // reading K/V once per KV head (D=64: 8 thr/tok, D=128: 16 thr/tok, D=256: 32 thr/tok).
 template <int D_PAD, int GQA_G, bool IS_PAGED, int NUM_THREADS = 128, int CHUNK = 1, bool APPEND = false,
-          class Payload = FlashAttnFwdParams, class Token = int, bool IS_INT8_KV = false>
+          class Payload = FlashAttnFwdParams, class Token = int, KVDtype KV_DTYPE = KVDtype::FP16>
 __global__ void flash_decoding_gqa_splitk_kernel(
     const Payload args,
     float* __restrict__ O_partial,   // [B, H_q, N_q, num_splits, D_PAD]
@@ -63,8 +65,11 @@ __global__ void flash_decoding_gqa_splitk_kernel(
     const int win_left = p.window_size_left;
     const int win_right = p.is_causal ? 0 : p.window_size_right;
 
+    const int prefix_len = (p.prefix_lens != nullptr) ? p.prefix_lens[b] : 0;
     int k_min = (win_left >= 0) ? max(0, q_idx + causal_offset - win_left) : 0;
-    int k_max = (p.is_causal || win_right >= 0) ? min(cur_Nkv, q_idx + causal_offset + win_right + 1) : cur_Nkv;
+    int k_max = (p.is_causal || win_right >= 0)
+                    ? min(cur_Nkv, max(q_idx + causal_offset + win_right + 1, p.is_causal ? prefix_len : 0))
+                    : cur_Nkv;
     if (k_max < k_min) k_max = k_min;
 
     const int total_k = k_max - k_min;
@@ -101,19 +106,23 @@ __global__ void flash_decoding_gqa_splitk_kernel(
                                : make_uint4(0,0,0,0);
     }
 
+    constexpr bool IS_Q8_KV = (KV_DTYPE != KVDtype::FP16);
+    constexpr bool IS_FP8_KV = (KV_DTYPE == KVDtype::FP8_E4M3);
     const __half* K_base = p.K + k_off;
     const __half* V_base = p.V + v_off;
-    const int8_t* K_i8_base = IS_INT8_KV ? (reinterpret_cast<const int8_t*>(p.K) + k_off) : nullptr;
-    const int8_t* V_i8_base = IS_INT8_KV ? (reinterpret_cast<const int8_t*>(p.V) + v_off) : nullptr;
-    const float* K_sc_base  = IS_INT8_KV ? (p.k_scales + (int64_t)h_kv * p.k_scale_stride_h) : nullptr;
-    const float* V_sc_base  = IS_INT8_KV ? (p.v_scales + (int64_t)h_kv * p.v_scale_stride_h) : nullptr;
+    const int8_t* K_i8_base = IS_Q8_KV ? (reinterpret_cast<const int8_t*>(p.K) + k_off) : nullptr;
+    const int8_t* V_i8_base = IS_Q8_KV ? (reinterpret_cast<const int8_t*>(p.V) + v_off) : nullptr;
+    const float* K_sc_base  = IS_Q8_KV ? (p.k_scales + (int64_t)h_kv * p.k_scale_stride_h) : nullptr;
+    const float* V_sc_base  = IS_Q8_KV ? (p.v_scales + (int64_t)h_kv * p.v_scale_stride_h) : nullptr;
+    const float fp8_ks_head = IS_FP8_KV ? K_sc_base[0] : 1.0f;
+    const float fp8_vs_head = IS_FP8_KV ? V_sc_base[0] : 1.0f;
     const int32_t* block_table_b = IS_PAGED ? (p.block_table + (int64_t)b * p.block_table_stride_b) : nullptr;
     const bool pow2_page = IS_PAGED && ((p.page_block_size & (p.page_block_size - 1)) == 0);
     const int page_shift = pow2_page ? (__ffs(p.page_block_size) - 1) : 0;
     const int page_mask  = p.page_block_size - 1;
     const bool has_alibi = (p.alibi_slopes != nullptr);
 
-    auto load_kv_pair_i8 = [&](int row_idx, uint2& out_k, uint2& out_v, float& out_ks, float& out_vs) {
+    auto load_kv_pair_q8 = [&](int row_idx, uint2& out_k, uint2& out_v, float& out_ks, float& out_vs) {
         if (d_base < p.D) {
             int phys_blk = pow2_page ? block_table_b[row_idx >> page_shift] : block_table_b[row_idx / p.page_block_size];
             int blk_off  = pow2_page ? (row_idx & page_mask) : (row_idx % p.page_block_size);
@@ -121,14 +130,18 @@ __global__ void flash_decoding_gqa_splitk_kernel(
             const int8_t* v_row = V_i8_base + (int64_t)phys_blk * p.v_stride_block + (int64_t)blk_off * p.v_stride_n;
             out_k = *reinterpret_cast<const uint2*>(k_row + d_base);
             out_v = *reinterpret_cast<const uint2*>(v_row + d_base);
-            out_ks = K_sc_base[(int64_t)phys_blk * p.k_scale_stride_block + (int64_t)blk_off * p.k_scale_stride_n];
-            out_vs = V_sc_base[(int64_t)phys_blk * p.v_scale_stride_block + (int64_t)blk_off * p.v_scale_stride_n];
+            out_ks = IS_FP8_KV ? fp8_ks_head : K_sc_base[(int64_t)phys_blk * p.k_scale_stride_block + (int64_t)blk_off * p.k_scale_stride_n];
+            out_vs = IS_FP8_KV ? fp8_vs_head : V_sc_base[(int64_t)phys_blk * p.v_scale_stride_block + (int64_t)blk_off * p.v_scale_stride_n];
         } else {
             out_k = make_uint2(0, 0);
             out_v = make_uint2(0, 0);
             out_ks = 0.0f;
             out_vs = 0.0f;
         }
+    };
+    auto unpack_q8x4 = [&](uint32_t v, float& f0, float& f1, float& f2, float& f3) {
+        if constexpr (IS_FP8_KV) unpack_fp8x4_to_f4(v, f0, f1, f2, f3);
+        else unpack_i8x4_to_f4(v, f0, f1, f2, f3);
     };
 
     auto load_kv_pair = [&](int row_idx, uint4& out_k, uint4& out_v) {
@@ -206,7 +219,7 @@ __global__ void flash_decoding_gqa_splitk_kernel(
     // Process several independent tokens per lane before rescaling once.
     // Keep the tail in the scalar loop to avoid speculative cache accesses.
     int pos = k_start + tok_grp;
-    if constexpr (IS_INT8_KV) {
+    if constexpr (IS_Q8_KV) {
         static_assert(IS_PAGED && !APPEND);
         if constexpr (CHUNK > 1) {
             static_assert(GQA_G == 1 && NUM_THREADS == 128);
@@ -217,13 +230,13 @@ __global__ void flash_decoding_gqa_splitk_kernel(
                 #pragma unroll
                 for (int j = 0; j < CHUNK; ++j) {
                     int row = pos + j * GROUPS_PER_BLK;
-                    load_kv_pair_i8(row, keys[j], values[j], k_sc[j], v_sc[j]);
+                    load_kv_pair_q8(row, keys[j], values[j], k_sc[j], v_sc[j]);
                 }
                 #pragma unroll
                 for (int j = 0; j < CHUNK; ++j) {
                     float kf0, kf1, kf2, kf3, kf4, kf5, kf6, kf7;
-                    unpack_i8x4_to_f4(keys[j].x, kf0, kf1, kf2, kf3);
-                    unpack_i8x4_to_f4(keys[j].y, kf4, kf5, kf6, kf7);
+                    unpack_q8x4(keys[j].x, kf0, kf1, kf2, kf3);
+                    unpack_q8x4(keys[j].y, kf4, kf5, kf6, kf7);
                     float2 q0 = __half22float2(qh[0]), q1 = __half22float2(qh[1]);
                     float2 q2 = __half22float2(qh[2]), q3 = __half22float2(qh[3]);
                     float dot = fmaf(q0.x, kf0, fmaf(q0.y, kf1, fmaf(q1.x, kf2, fmaf(q1.y, kf3,
@@ -249,8 +262,8 @@ __global__ void flash_decoding_gqa_splitk_kernel(
                     l_w[0] += w;
                     float wv = w * v_sc[j];
                     float vf0, vf1, vf2, vf3, vf4, vf5, vf6, vf7;
-                    unpack_i8x4_to_f4(values[j].x, vf0, vf1, vf2, vf3);
-                    unpack_i8x4_to_f4(values[j].y, vf4, vf5, vf6, vf7);
+                    unpack_q8x4(values[j].x, vf0, vf1, vf2, vf3);
+                    unpack_q8x4(values[j].y, vf4, vf5, vf6, vf7);
                     o_w[0][0] = fmaf(wv, vf0, o_w[0][0]); o_w[0][1] = fmaf(wv, vf1, o_w[0][1]);
                     o_w[0][2] = fmaf(wv, vf2, o_w[0][2]); o_w[0][3] = fmaf(wv, vf3, o_w[0][3]);
                     o_w[0][4] = fmaf(wv, vf4, o_w[0][4]); o_w[0][5] = fmaf(wv, vf5, o_w[0][5]);
@@ -261,19 +274,19 @@ __global__ void flash_decoding_gqa_splitk_kernel(
         if (pos < k_end) {
             uint2 kv_cur, vv_cur;
             float ks_cur, vs_cur;
-            load_kv_pair_i8(pos, kv_cur, vv_cur, ks_cur, vs_cur);
+            load_kv_pair_q8(pos, kv_cur, vv_cur, ks_cur, vs_cur);
             for (int k_pos = pos; k_pos < k_end; k_pos += GROUPS_PER_BLK) {
                 uint2 kv_next, vv_next;
                 float ks_next, vs_next;
                 const int next_pos = k_pos + GROUPS_PER_BLK;
                 if (next_pos < k_end) {
-                    load_kv_pair_i8(next_pos, kv_next, vv_next, ks_next, vs_next);
+                    load_kv_pair_q8(next_pos, kv_next, vv_next, ks_next, vs_next);
                 }
                 float kf[8], vf[8];
-                unpack_i8x4_to_f4(kv_cur.x, kf[0], kf[1], kf[2], kf[3]);
-                unpack_i8x4_to_f4(kv_cur.y, kf[4], kf[5], kf[6], kf[7]);
-                unpack_i8x4_to_f4(vv_cur.x, vf[0], vf[1], vf[2], vf[3]);
-                unpack_i8x4_to_f4(vv_cur.y, vf[4], vf[5], vf[6], vf[7]);
+                unpack_q8x4(kv_cur.x, kf[0], kf[1], kf[2], kf[3]);
+                unpack_q8x4(kv_cur.y, kf[4], kf[5], kf[6], kf[7]);
+                unpack_q8x4(vv_cur.x, vf[0], vf[1], vf[2], vf[3]);
+                unpack_q8x4(vv_cur.y, vf[4], vf[5], vf[6], vf[7]);
                 const float eff_k_scale = scale * ks_cur;
 
                 #pragma unroll
@@ -446,11 +459,14 @@ __global__ void flash_decoding_gqa_splitk_kernel(
             float a = tid < GROUPS_PER_BLK ? smem_m[tid] : -1e30f;
             float c = GROUPS_PER_BLK == 64 ? smem_m[tid+32] : -1e30f;
             float m = fmaxf(a, c);
+            if (p.s_aux != nullptr) m = fmaxf(m, p.s_aux[h_q_base]);
             #pragma unroll
             for (int i = 16; i; i >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, i));
-            float u = expf(a - m), w = expf(c - m);
+            float u = (tid < GROUPS_PER_BLK && smem_l[tid] > 0.f) ? expf(a - m) : 0.f;
+            float w = (GROUPS_PER_BLK == 64 && smem_l[tid+32] > 0.f) ? expf(c - m) : 0.f;
             float sum = tid < GROUPS_PER_BLK ? smem_l[tid] * u : 0.f;
             if constexpr (GROUPS_PER_BLK == 64) sum += smem_l[tid+32] * w;
+            if (tid == 0 && p.s_aux != nullptr) sum += expf(p.s_aux[h_q_base] - m);
             #pragma unroll
             for (int i = 16; i; i >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, i);
             float inv = sum > 0.f ? 1.f / sum : 0.f;
@@ -491,7 +507,10 @@ __global__ void flash_decoding_gqa_splitk_kernel(
             for (int w = 0; w < GROUPS_PER_BLK; ++w) {
                 if (smem_l[w] > 0.0f) m_blk = fmaxf(m_blk, smem_m[w]);
             }
-            float l_blk = 0.0f;
+            if (!O_partial && p.s_aux != nullptr) {
+                m_blk = fmaxf(m_blk, p.s_aux[h_q_base + g]);
+            }
+            float l_blk = (!O_partial && p.s_aux != nullptr) ? expf(p.s_aux[h_q_base + g] - m_blk) : 0.0f;
             float sw[GROUPS_PER_BLK];
             #pragma unroll
             for (int w = 0; w < GROUPS_PER_BLK; ++w) {
@@ -575,12 +594,14 @@ __global__ void flash_decoding_combine_kernel(
         float a = i < num_splits ? lse_ptr[i] : -1e30f;
         float b_lse = i + 32 < num_splits ? lse_ptr[i + 32] : -1e30f;
         float m = fmaxf(a, b_lse);
+        if (p.s_aux != nullptr) m = fmaxf(m, p.s_aux[h_q]);
         #pragma unroll
         for (int d = 16; d; d >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, d));
         constexpr float LOG2E = 1.4426950408889634f;
         float x = a > -1e29f ? fast_exp2((a - m) * LOG2E) : 0.f;
         float y = b_lse > -1e29f ? fast_exp2((b_lse - m) * LOG2E) : 0.f;
         float sum = x + y;
+        if (i == 0 && p.s_aux != nullptr) sum += expf(p.s_aux[h_q] - m);
         #pragma unroll
         for (int d = 16; d; d >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, d);
         float inv = sum > 0.f ? 1.f / sum : 0.f;
@@ -643,7 +664,7 @@ inline int compute_flash_decoding_splits(int B, int H_q, int N_q, int N_kv) {
 }
 
 inline int packed_decode_group(const FlashAttnFwdParams& p) {
-    if (p.k_scales != nullptr) return 0;
+    if (p.k_scales != nullptr || p.s_aux != nullptr || p.prefix_lens != nullptr || p.kv_dtype != 0) return 0;
     if (p.N_q < 4 || p.N_q > 16 || (p.D != 64 && p.D != 128) ||
         p.window_size_left >= 0 || (!p.is_causal && p.window_size_right >= 0) ||
         p.alibi_slopes || p.softcap > 0 || p.dropout_p > 0 ||
@@ -664,7 +685,8 @@ inline int choose_decode_splits(const FlashAttnFwdParams& p, int available) {
     if (p.D == 32) g = min(4, g);
     int64_t blocks = int64_t(p.B) * (p.H_q / g) * (packed ? 1 : p.N_q);
     int max_splits = compute_flash_decoding_splits(p.B, p.H_q, p.N_q, length);
-    if (p.k_scales == nullptr && can_use_hmma_gqa_decode(p)) {
+#ifndef V100_FA_NO_HMMA_DECODE
+    if (p.k_scales == nullptr && p.s_aux == nullptr && p.prefix_lens == nullptr && p.kv_dtype == 0 && can_use_hmma_gqa_decode(p)) {
         int64_t kv_blocks = int64_t(p.B) * p.H_kv;
         if (kv_blocks >= 128) return 1;
         if (regular_paged_gqa(p)) {
@@ -698,6 +720,7 @@ inline int choose_decode_splits(const FlashAttnFwdParams& p, int available) {
         if (splits > cap) splits = cap;
         return max(1, min(64, splits));
     }
+#endif
     // Wave-aware 80-SM split heuristic for SIMT / packed decode.
     const int min_kv_per_split = packed ? 128 : 64;
     const int max_useful = max(1, length / min_kv_per_split);
@@ -772,7 +795,7 @@ inline cudaError_t dispatch_packed(const FlashAttnFwdParams& p, float* out, floa
     return packed_decode<D,G,W,false>(p,out,lse,splits,stream);
 }
 
-template <int D_PAD, int GQA_G, bool IS_INT8_KV = false>
+template <int D_PAD, int GQA_G, KVDtype KV_DTYPE = KVDtype::FP16>
 inline cudaError_t dispatch_gqa_paged(
     const FlashAttnFwdParams& p,
     float* O_partial,
@@ -785,8 +808,8 @@ inline cudaError_t dispatch_gqa_paged(
     dim3 grid2(p.B * p.H_q, p.N_q);
     dim3 block2(128);
 
-    if constexpr (IS_INT8_KV) {
-        flash_decoding_gqa_splitk_kernel<D_PAD, GQA_G, true, 128, 1, false, FlashAttnFwdParams, int, true>
+    if constexpr (KV_DTYPE != KVDtype::FP16) {
+        flash_decoding_gqa_splitk_kernel<D_PAD, GQA_G, true, 128, 1, false, FlashAttnFwdParams, int, KV_DTYPE>
             <<<grid1, block1, 0, stream>>>(p, O_partial, LSE_partial, num_splits);
     } else if (p.block_table != nullptr) {
         flash_decoding_gqa_splitk_kernel<D_PAD, GQA_G, true><<<grid1, block1, 0, stream>>>(p, O_partial, LSE_partial, num_splits);
@@ -799,7 +822,49 @@ inline cudaError_t dispatch_gqa_paged(
     return cudaGetLastError();
 }
 
-inline cudaError_t launch_flash_decoding_sm70(
+inline cudaError_t launch_flash_decoding_quant_sm70(
+    const FlashAttnFwdParams& p,
+    float* O_partial,
+    float* LSE_partial,
+    int num_splits,
+    cudaStream_t stream = 0
+) {
+    if (p.D < 8 || p.D % 8 != 0 || num_splits < 1 || num_splits > 64 || (!O_partial && (num_splits > 1 || p.cu_seqlens_q)) ||
+        (O_partial && !LSE_partial)) return cudaErrorInvalidValue;
+    if (!p.block_table || !p.k_scales || !p.v_scales || (p.D != 64 && p.D != 128 && p.D != 256)) return cudaErrorNotSupported;
+    const KVDtype kv_dt = resolve_kv_dtype(p);
+    const int g = select_gqa_group(p.H_q, p.H_kv);
+    auto launch_q = [&](auto d_tag, auto kv_tag) -> cudaError_t {
+        constexpr int D_PAD = decltype(d_tag)::value;
+        constexpr KVDtype KDT = decltype(kv_tag)::value;
+        if (!O_partial) {
+            constexpr int threads = 128;
+            dim3 grid(1, p.B * p.H_q, p.N_q);
+            auto run = [&](const auto& args) {
+                using Payload = std::decay_t<decltype(args)>;
+                auto fn = flash_decoding_gqa_splitk_kernel<D_PAD, 1, true, threads, 4, false, Payload, int, KDT>;
+                fn<<<grid, threads, 0, stream>>>(args, nullptr, nullptr, 1, 0);
+            };
+            if (PackedFwdArgsInt8::supports(p)) run(PackedFwdArgsInt8(p));
+            else run(p);
+            return cudaGetLastError();
+        }
+        if (g == 8) return dispatch_gqa_paged<D_PAD, 8, KDT>(p, O_partial, LSE_partial, num_splits, stream);
+        if (g == 4) return dispatch_gqa_paged<D_PAD, 4, KDT>(p, O_partial, LSE_partial, num_splits, stream);
+        if (g == 2) return dispatch_gqa_paged<D_PAD, 2, KDT>(p, O_partial, LSE_partial, num_splits, stream);
+        return dispatch_gqa_paged<D_PAD, 1, KDT>(p, O_partial, LSE_partial, num_splits, stream);
+    };
+    auto dispatch_dt = [&](auto kv_tag) -> cudaError_t {
+        if (p.D == 64)  return launch_q(std::integral_constant<int, 64>{}, kv_tag);
+        if (p.D == 128) return launch_q(std::integral_constant<int, 128>{}, kv_tag);
+        return launch_q(std::integral_constant<int, 256>{}, kv_tag);
+    };
+    if (kv_dt == KVDtype::FP8_E4M3) return dispatch_dt(std::integral_constant<KVDtype, KVDtype::FP8_E4M3>{});
+    return dispatch_dt(std::integral_constant<KVDtype, KVDtype::INT8_PTH>{});
+}
+
+#ifndef V100_FA_NO_HMMA_DECODE
+inline cudaError_t launch_flash_decoding_fp16_sm70(
     const FlashAttnFwdParams& p,
     float* O_partial,
     float* LSE_partial,
@@ -809,33 +874,7 @@ inline cudaError_t launch_flash_decoding_sm70(
 ) {
     if (p.D < 8 || p.D % 8 != 0 || num_splits < 1 || num_splits > 64 || (!O_partial && (num_splits > 1 || p.cu_seqlens_q)) ||
         (O_partial && !LSE_partial)) return cudaErrorInvalidValue;
-    if (p.k_scales != nullptr) {
-        if (!p.block_table || !p.v_scales || (p.D != 64 && p.D != 128 && p.D != 256)) return cudaErrorNotSupported;
-        const int g = select_gqa_group(p.H_q, p.H_kv);
-        auto launch_i8 = [&](auto d_tag) -> cudaError_t {
-            constexpr int D_PAD = decltype(d_tag)::value;
-            if (!O_partial) {
-                constexpr int threads = 128;
-                dim3 grid(1, p.B * p.H_q, p.N_q);
-                auto run = [&](const auto& args) {
-                    using Payload = std::decay_t<decltype(args)>;
-                    auto fn = flash_decoding_gqa_splitk_kernel<D_PAD, 1, true, threads, 4, false, Payload, int, true>;
-                    fn<<<grid, threads, 0, stream>>>(args, nullptr, nullptr, 1, 0);
-                };
-                if (PackedFwdArgsInt8::supports(p)) run(PackedFwdArgsInt8(p));
-                else run(p);
-                return cudaGetLastError();
-            }
-            if (g == 8) return dispatch_gqa_paged<D_PAD, 8, true>(p, O_partial, LSE_partial, num_splits, stream);
-            if (g == 4) return dispatch_gqa_paged<D_PAD, 4, true>(p, O_partial, LSE_partial, num_splits, stream);
-            if (g == 2) return dispatch_gqa_paged<D_PAD, 2, true>(p, O_partial, LSE_partial, num_splits, stream);
-            return dispatch_gqa_paged<D_PAD, 1, true>(p, O_partial, LSE_partial, num_splits, stream);
-        };
-        if (p.D == 64)  return launch_i8(std::integral_constant<int, 64>{});
-        if (p.D == 128) return launch_i8(std::integral_constant<int, 128>{});
-        return launch_i8(std::integral_constant<int, 256>{});
-    }
-    if (can_use_hmma_gqa_decode(p)) {
+    if (p.s_aux == nullptr && p.prefix_lens == nullptr && can_use_hmma_gqa_decode(p)) {
         // Single-launch fused Split-K + last-block reduction (no 2nd kernel launch!)
         return (p.D == 128)
             ? launch_hmma_gqa_decode_d<128>(p, O_partial, LSE_partial, num_splits, stream, counters)
@@ -883,5 +922,6 @@ inline cudaError_t launch_flash_decoding_sm70(
     else if (p.D <= 256) return launch_d(std::integral_constant<int, 256>{});
     return cudaErrorNotSupported;
 }
+#endif
 
 } // namespace v100_fa

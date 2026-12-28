@@ -262,10 +262,40 @@ __device__ __forceinline__ void unpack_i8x4_to_f4(
     f3 = static_cast<float>(static_cast<int8_t>((v >> 24) & 0xFFu));
 }
 
-__device__ __forceinline__ float4 dequant_i8x8_to_f4(uint2 packed, float s) {
+// Software FP8 E4M3FN (torch.float8_e4m3fn) -> FP32 converter (exact for all 256 values incl. subnormals).
+__device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t x) {
+    uint32_t s = uint32_t(x & 0x80u) << 24;
+    uint32_t em = x & 0x7Fu;
+    if (em == 0u) return __uint_as_float(s);
+    if (em == 0x7Fu) return __uint_as_float(s | 0x7FC00000u);
+    uint32_t e = em >> 3;
+    uint32_t m = em & 0x7u;
+    if (e == 0u) {
+        float val = static_cast<float>(m) * 0.001953125f; // m * 2^-9
+        return s ? -val : val;
+    }
+    return __uint_as_float(s | ((e + 120u) << 23) | (m << 20));
+}
+
+__device__ __forceinline__ void unpack_fp8x4_to_f4(
+    uint32_t v, float& f0, float& f1, float& f2, float& f3
+) {
+    f0 = fp8_e4m3_to_f32(static_cast<uint8_t>(v & 0xFFu));
+    f1 = fp8_e4m3_to_f32(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    f2 = fp8_e4m3_to_f32(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    f3 = fp8_e4m3_to_f32(static_cast<uint8_t>((v >> 24) & 0xFFu));
+}
+
+template <bool IS_FP8 = false>
+__device__ __forceinline__ float4 dequant_q8x8_to_f4(uint2 packed, float s) {
     float f0, f1, f2, f3, f4, f5, f6, f7;
-    unpack_i8x4_to_f4(packed.x, f0, f1, f2, f3);
-    unpack_i8x4_to_f4(packed.y, f4, f5, f6, f7);
+    if constexpr (IS_FP8) {
+        unpack_fp8x4_to_f4(packed.x, f0, f1, f2, f3);
+        unpack_fp8x4_to_f4(packed.y, f4, f5, f6, f7);
+    } else {
+        unpack_i8x4_to_f4(packed.x, f0, f1, f2, f3);
+        unpack_i8x4_to_f4(packed.y, f4, f5, f6, f7);
+    }
     uint4 out_h;
     out_h.x = pack_f32_to_h2(f0 * s, f1 * s);
     out_h.y = pack_f32_to_h2(f2 * s, f3 * s);
@@ -274,9 +304,9 @@ __device__ __forceinline__ float4 dequant_i8x8_to_f4(uint2 packed, float s) {
     return *reinterpret_cast<const float4*>(&out_h);
 }
 
-// Paged INT8 per-token-head KV-cache Global -> Register (dequantized to FP16 float4 on load).
-template <int ROWS, int D_PAD, int NUM_THREADS>
-__device__ __forceinline__ void load_paged_int8_tile_g2r(
+// Paged 8-bit KV-cache (INT8 per-token-head or FP8 E4M3FN) Global -> Register (dequantized to FP16 float4 on load).
+template <int ROWS, int D_PAD, int NUM_THREADS, bool IS_FP8 = false>
+__device__ __forceinline__ void load_paged_q8_tile_g2r(
     float4 regs[(ROWS * (D_PAD / 8)) / NUM_THREADS],
     const int8_t* __restrict__ kv_cache_head_base,  // K_cache + h_kv * k_stride_h
     const float* __restrict__ scale_head_base,      // k_scales + h_kv * k_scale_stride_h
@@ -298,12 +328,13 @@ __device__ __forceinline__ void load_paged_int8_tile_g2r(
     const bool pow2 = (page_block_size & (page_block_size - 1)) == 0;
     const int page_shift = pow2 ? (__ffs(page_block_size) - 1) : 0;
     const int page_mask  = page_block_size - 1;
+    const float fp8_head_scale = IS_FP8 ? scale_head_base[0] : 1.0f;
 
     if (pow2 && page_block_size >= ROWS) {
         const int phys_blk = (row_start < max_rows) ? block_table_b[row_start >> page_shift] : 0;
         const int row_off = row_start & page_mask;
         const int8_t* kv_base = kv_cache_head_base + (int64_t)phys_blk * kv_stride_block + (int64_t)row_off * kv_stride_token;
-        const float*  sc_base = scale_head_base + (int64_t)phys_blk * scale_stride_block + (int64_t)row_off * scale_stride_token;
+        const float*  sc_base = IS_FP8 ? nullptr : (scale_head_base + (int64_t)phys_blk * scale_stride_block + (int64_t)row_off * scale_stride_token);
         #pragma unroll
         for (int i = 0; i < ITERS; ++i) {
             int idx = tid + i * NUM_THREADS;
@@ -311,8 +342,8 @@ __device__ __forceinline__ void load_paged_int8_tile_g2r(
             int col = (idx % VECS_PER_ROW) * 8;
             if (row_start + r < max_rows) {
                 uint2 packed = *reinterpret_cast<const uint2*>(kv_base + (int64_t)r * kv_stride_token + col);
-                float s = sc_base[(int64_t)r * scale_stride_token];
-                regs[i] = dequant_i8x8_to_f4(packed, s);
+                float s = IS_FP8 ? fp8_head_scale : sc_base[(int64_t)r * scale_stride_token];
+                regs[i] = dequant_q8x8_to_f4<IS_FP8>(packed, s);
             } else {
                 regs[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
@@ -326,8 +357,8 @@ __device__ __forceinline__ void load_paged_int8_tile_g2r(
             const int p1 = (row_start + 16 < max_rows) ? block_table_b[(row_start >> 4) + 1] : p0;
             const int8_t* kv0 = kv_cache_head_base + (int64_t)p0 * kv_stride_block;
             const int8_t* kv1 = kv_cache_head_base + (int64_t)p1 * kv_stride_block;
-            const float*  sc0 = scale_head_base + (int64_t)p0 * scale_stride_block;
-            const float*  sc1 = scale_head_base + (int64_t)p1 * scale_stride_block;
+            const float*  sc0 = IS_FP8 ? nullptr : (scale_head_base + (int64_t)p0 * scale_stride_block);
+            const float*  sc1 = IS_FP8 ? nullptr : (scale_head_base + (int64_t)p1 * scale_stride_block);
             #pragma unroll
             for (int i = 0; i < ITERS; ++i) {
                 int idx = tid + i * NUM_THREADS;
@@ -335,11 +366,10 @@ __device__ __forceinline__ void load_paged_int8_tile_g2r(
                 int col = (idx % VECS_PER_ROW) * 8;
                 if (row_start + r < max_rows) {
                     const int8_t* kvb = (r < 16) ? kv0 : kv1;
-                    const float*  scb = (r < 16) ? sc0 : sc1;
                     int off = r & 15;
                     uint2 packed = *reinterpret_cast<const uint2*>(kvb + (int64_t)off * kv_stride_token + col);
-                    float s = scb[(int64_t)off * scale_stride_token];
-                    regs[i] = dequant_i8x8_to_f4(packed, s);
+                    float s = IS_FP8 ? fp8_head_scale : ((r < 16) ? sc0 : sc1)[(int64_t)off * scale_stride_token];
+                    regs[i] = dequant_q8x8_to_f4<IS_FP8>(packed, s);
                 } else {
                     regs[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 }
@@ -348,7 +378,7 @@ __device__ __forceinline__ void load_paged_int8_tile_g2r(
         }
     }
 
-    #pragma unroll
+    #pragma unroll 1
     for (int i = 0; i < ITERS; ++i) {
         int idx = tid + i * NUM_THREADS;
         int r = idx / VECS_PER_ROW;
@@ -359,8 +389,8 @@ __device__ __forceinline__ void load_paged_int8_tile_g2r(
             int blk_off  = pow2 ? (g_r & page_mask) : (g_r % page_block_size);
             const int8_t* ptr = kv_cache_head_base + (int64_t)phys_blk * kv_stride_block + (int64_t)blk_off * kv_stride_token + col;
             uint2 packed = *reinterpret_cast<const uint2*>(ptr);
-            float s = scale_head_base[(int64_t)phys_blk * scale_stride_block + (int64_t)blk_off * scale_stride_token];
-            regs[i] = dequant_i8x8_to_f4(packed, s);
+            float s = IS_FP8 ? fp8_head_scale : scale_head_base[(int64_t)phys_blk * scale_stride_block + (int64_t)blk_off * scale_stride_token];
+            regs[i] = dequant_q8x8_to_f4<IS_FP8>(packed, s);
         } else {
             regs[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }

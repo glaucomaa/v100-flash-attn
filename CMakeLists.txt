@@ -8,10 +8,29 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 find_package(CUDAToolkit REQUIRED)
 
-add_library(v100_flash_attn SHARED
+option(V100_FA_BUILD_BWD "Build backward pass kernels" ON)
+option(V100_FA_BUILD_D256 "Build D > 128 (160/192/256) forward kernels" ON)
+
+set(V100_FA_SOURCES
     csrc/v100_flash_attn_fwd_api.cu
-    csrc/v100_flash_attn_bwd_api.cu
+    csrc/fwd_d64.cu
+    csrc/fwd_d128.cu
+    csrc/decode_fp16.cu
+    csrc/decode_quant.cu
     csrc/v100_flash_attn_c_api.cu
+)
+if(V100_FA_BUILD_D256)
+    list(APPEND V100_FA_SOURCES csrc/fwd_d256.cu)
+endif()
+if(V100_FA_BUILD_BWD)
+    list(APPEND V100_FA_SOURCES csrc/v100_flash_attn_bwd_api.cu)
+endif()
+
+add_library(v100_flash_attn SHARED ${V100_FA_SOURCES})
+
+target_compile_definitions(v100_flash_attn PRIVATE
+    V100_FA_BUILD_BWD=$<IF:$<BOOL:${V100_FA_BUILD_BWD}>,1,0>
+    V100_FA_BUILD_D256=$<IF:$<BOOL:${V100_FA_BUILD_D256}>,1,0>
 )
 
 target_include_directories(v100_flash_attn PUBLIC csrc)

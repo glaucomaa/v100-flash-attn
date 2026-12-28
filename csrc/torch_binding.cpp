@@ -19,8 +19,14 @@ static int pad_head_dim(int D) {
 }
 
 static bool is_supported_dim(int D) {
-    return (D == 32 || D == 64 || D == 128 || D == 256 || (D > 64 && D < 128 && (D % 8 == 0)));
+    return (D == 32 || D == 64 || D == 128 || D == 256 ||
+            (D > 64 && D < 128 && (D % 8 == 0)) ||
+            (D > 128 && D < 256 && (D % 8 == 0)));
 }
+
+#ifndef V100_FA_BUILD_BWD
+#define V100_FA_BUILD_BWD 1
+#endif
 
 // Default decode scratch budget is 0 B unless set at build time
 // (V100_FA_DECODE_SPLITK=1 or V100_FA_DECODE_SPLIT_BYTES) or runtime (V100_FA_SPLIT_BYTES).
@@ -137,6 +143,45 @@ static torch::Tensor append_kv(torch::Tensor kc, torch::Tensor vc,
     return updated;
 }
 
+static inline torch::Tensor ensure_i32_contig(const torch::Tensor& t) {
+    if (t.scalar_type() == torch::kInt32 && t.is_contiguous()) return t;
+    return t.to(torch::kInt32).contiguous();
+}
+
+static inline void bind_s_aux_and_prefix_lens(
+    v100_fa::FlashAttnFwdParams& p,
+    const torch::Tensor& q,
+    const c10::optional<torch::Tensor>& s_aux_,
+    const c10::optional<torch::Tensor>& prefix_lens_,
+    torch::Tensor& s_aux_c,
+    torch::Tensor& prefix_c
+) {
+    if (s_aux_.has_value() && s_aux_->defined()) {
+        TORCH_CHECK(s_aux_->is_cuda() && s_aux_->device() == q.device() &&
+                    s_aux_->dim() == 1 && s_aux_->size(0) == p.H_q,
+                    "s_aux must be a 1D CUDA tensor of shape [H_q]");
+        s_aux_c = (s_aux_->scalar_type() == torch::kFloat32 && s_aux_->is_contiguous())
+                      ? *s_aux_
+                      : s_aux_->to(torch::kFloat32).contiguous();
+        p.s_aux = s_aux_c.data_ptr<float>();
+    }
+    if (prefix_lens_.has_value() && prefix_lens_->defined()) {
+        TORCH_CHECK(prefix_lens_->is_cuda() && prefix_lens_->device() == q.device() &&
+                    prefix_lens_->dim() == 1 && prefix_lens_->size(0) >= p.B,
+                    "prefix_lens must be a 1D CUDA int32 tensor of shape [B]");
+        prefix_c = ensure_i32_contig(*prefix_lens_);
+        p.prefix_lens = prefix_c.data_ptr<int32_t>();
+    }
+}
+
+static inline bool is_fp8_kv_dtype(torch::ScalarType dt) {
+    return dt == torch::kFloat8_e4m3fn || dt == torch::kByte;
+}
+
+static inline bool is_quant_kv_dtype(torch::ScalarType dt) {
+    return dt == torch::kInt8 || is_fp8_kv_dtype(dt);
+}
+
 // Dense forward (BHSD or BSHD) with optional Split-K decode dispatch.
 std::tuple<torch::Tensor, torch::Tensor> v100_fwd(
     const torch::Tensor& q,
@@ -153,7 +198,9 @@ std::tuple<torch::Tensor, torch::Tensor> v100_fwd(
     int64_t philox_seed,
     int64_t philox_offset,
     bool return_lse,
-    int num_splits_override
+    int num_splits_override,
+    c10::optional<torch::Tensor> s_aux_ = c10::nullopt,
+    c10::optional<torch::Tensor> prefix_lens_ = c10::nullopt
 ) {
     TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda(), "Q, K, V must be CUDA tensors");
     TORCH_CHECK(q.scalar_type() == torch::kFloat16 &&
@@ -208,12 +255,13 @@ std::tuple<torch::Tensor, torch::Tensor> v100_fwd(
     p.window_size_right = window_size_right;
     p.softcap = (float)softcap;
 
-    torch::Tensor alibi_c;
+    torch::Tensor alibi_c, s_aux_c, prefix_c;
     if (alibi_slopes_.has_value() && alibi_slopes_->defined()) {
         alibi_c = alibi_slopes_->to(torch::kFloat32).contiguous();
         p.alibi_slopes = alibi_c.data_ptr<float>();
         p.alibi_stride_b = (alibi_c.dim() == 2) ? alibi_c.stride(0) : 0;
     }
+    bind_s_aux_and_prefix_lens(p, q, s_aux_, prefix_lens_, s_aux_c, prefix_c);
 
     p.dropout_p = (float)dropout_p;
     p.rp_dropout = (dropout_p > 0.0) ? (1.0f / (1.0f - (float)dropout_p)) : 1.0f;
@@ -240,12 +288,7 @@ std::tuple<torch::Tensor, torch::Tensor> v100_fwd(
     return {out, lse};
 }
 
-static inline torch::Tensor ensure_i32_contig(const torch::Tensor& t) {
-    if (t.scalar_type() == torch::kInt32 && t.is_contiguous()) return t;
-    return t.to(torch::kInt32).contiguous();
-}
-
-static inline void bind_int8_kv_scales(
+static inline void bind_quant_kv_scales(
     v100_fa::FlashAttnFwdParams& p,
     const torch::Tensor& q,
     const torch::Tensor& k_cache,
@@ -253,31 +296,51 @@ static inline void bind_int8_kv_scales(
     const c10::optional<torch::Tensor>& k_scale_,
     const c10::optional<torch::Tensor>& v_scale_
 ) {
-    TORCH_CHECK(v_cache.scalar_type() == torch::kInt8, "v_cache must be int8 when k_cache is int8");
-    TORCH_CHECK(p.block_table != nullptr, "INT8 per-token-head KV-cache requires block_table");
-    TORCH_CHECK(p.D == 64 || p.D == 128 || p.D == 256, "INT8 KV-cache supports head_dim 64, 128 or 256, got ", p.D);
+    const auto dt = k_cache.scalar_type();
+    TORCH_CHECK(v_cache.scalar_type() == dt, "v_cache dtype must match k_cache dtype");
+    TORCH_CHECK(p.block_table != nullptr, "Quantized KV-cache requires block_table");
+    TORCH_CHECK(p.D == 64 || p.D == 128 || p.D == 256, "Quantized KV-cache supports head_dim 64, 128 or 256, got ", p.D);
     TORCH_CHECK(k_scale_.has_value() && k_scale_->defined() && v_scale_.has_value() && v_scale_->defined(),
-                "k_scale and v_scale are required for INT8 KV-cache");
+                "k_scale and v_scale are required for quantized KV-cache");
     const auto& ks = *k_scale_;
     const auto& vs = *v_scale_;
     TORCH_CHECK(ks.is_cuda() && vs.is_cuda() && ks.device() == q.device() && vs.device() == q.device(),
                 "k_scale and v_scale must be on the same CUDA device as q");
     TORCH_CHECK(ks.scalar_type() == torch::kFloat32 && vs.scalar_type() == torch::kFloat32,
                 "k_scale and v_scale must be float32");
-    TORCH_CHECK(ks.dim() == 3 && vs.dim() == 3 &&
-                ks.size(0) == k_cache.size(0) && ks.size(1) == k_cache.size(1) && ks.size(2) == k_cache.size(2) &&
-                vs.sizes() == ks.sizes(),
-                "k_scale and v_scale must have shape [num_blocks, block_size, num_kv_heads]");
-    p.K = reinterpret_cast<const __half*>(k_cache.data_ptr<int8_t>());
-    p.V = reinterpret_cast<const __half*>(v_cache.data_ptr<int8_t>());
+    p.K = reinterpret_cast<const __half*>(k_cache.data_ptr());
+    p.V = reinterpret_cast<const __half*>(v_cache.data_ptr());
     p.k_scales = ks.data_ptr<float>();
     p.v_scales = vs.data_ptr<float>();
-    p.k_scale_stride_block = ks.stride(0);
-    p.k_scale_stride_n     = ks.stride(1);
-    p.k_scale_stride_h     = ks.stride(2);
-    p.v_scale_stride_block = vs.stride(0);
-    p.v_scale_stride_n     = vs.stride(1);
-    p.v_scale_stride_h     = vs.stride(2);
+
+    if (dt == torch::kInt8) {
+        TORCH_CHECK(ks.dim() == 3 && vs.dim() == 3 &&
+                    ks.size(0) == k_cache.size(0) && ks.size(1) == k_cache.size(1) && ks.size(2) == k_cache.size(2) &&
+                    vs.sizes() == ks.sizes(),
+                    "INT8 k_scale and v_scale must have shape [num_blocks, block_size, num_kv_heads]");
+        p.kv_dtype = int(v100_fa::KVDtype::INT8_PTH);
+        p.k_scale_stride_block = ks.stride(0);
+        p.k_scale_stride_n     = ks.stride(1);
+        p.k_scale_stride_h     = ks.stride(2);
+        p.v_scale_stride_block = vs.stride(0);
+        p.v_scale_stride_n     = vs.stride(1);
+        p.v_scale_stride_h     = vs.stride(2);
+    } else {
+        // Software FP8 E4M3FN: per-tensor ([1] or 0D) or per-head ([H_kv]).
+        const int64_t H_kv = k_cache.size(2);
+        auto set_fp8_strides = [&](const torch::Tensor& s, int64_t& sb, int64_t& sn, int64_t& sh) {
+            if (s.dim() == 0 || (s.dim() == 1 && s.size(0) == 1)) {
+                sb = 0; sn = 0; sh = 0;
+            } else if (s.dim() == 1 && s.size(0) == H_kv) {
+                sb = 0; sn = 0; sh = s.stride(0);
+            } else {
+                TORCH_CHECK(false, "FP8 k_scale/v_scale must be scalar, [1], or [H_kv]");
+            }
+        };
+        p.kv_dtype = int(v100_fa::KVDtype::FP8_E4M3);
+        set_fp8_strides(ks, p.k_scale_stride_block, p.k_scale_stride_n, p.k_scale_stride_h);
+        set_fp8_strides(vs, p.v_scale_stride_block, p.v_scale_stride_n, p.v_scale_stride_h);
+    }
 }
 
 // Device-side prep for FULL CUDA Graph persistent varlen (1 CTA, zero host sync).
@@ -355,7 +418,9 @@ std::tuple<torch::Tensor, torch::Tensor> v100_varlen_fwd(
     c10::optional<torch::Tensor> graph_cu_m_blocks_ = c10::nullopt,
     c10::optional<torch::Tensor> graph_total_tiles_ = c10::nullopt,
     c10::optional<torch::Tensor> graph_tile_counter_ = c10::nullopt,
-    c10::optional<torch::Tensor> graph_num_seqs_ = c10::nullopt
+    c10::optional<torch::Tensor> graph_num_seqs_ = c10::nullopt,
+    c10::optional<torch::Tensor> s_aux_ = c10::nullopt,
+    c10::optional<torch::Tensor> prefix_lens_ = c10::nullopt
 ) {
     const bool is_paged = block_table_.has_value() && block_table_->defined();
     TORCH_CHECK(q.dim() == 3 && q.stride(2) == 1 && q.is_cuda() && q.scalar_type() == torch::kHalf,
@@ -412,11 +477,11 @@ std::tuple<torch::Tensor, torch::Tensor> v100_varlen_fwd(
             TORCH_CHECK(cu_k.is_cuda() && cu_k.device() == q.device() && cu_k.size(0) >= B + 1, "Invalid cu_seqlens_k");
             p.cu_seqlens_k = cu_k.data_ptr<int32_t>();
         }
-        if (k.scalar_type() == torch::kInt8) {
-            bind_int8_kv_scales(p, q, k, v, k_scale_, v_scale_);
+        if (is_quant_kv_dtype(k.scalar_type())) {
+            bind_quant_kv_scales(p, q, k, v, k_scale_, v_scale_);
         } else {
             TORCH_CHECK(k.scalar_type() == torch::kHalf && v.scalar_type() == torch::kHalf,
-                        "Paged varlen K/V must be float16 or int8");
+                        "Paged varlen K/V must be float16, int8, float8_e4m3fn, or uint8");
             p.K = reinterpret_cast<const __half*>(k.data_ptr<at::Half>());
             p.V = reinterpret_cast<const __half*>(v.data_ptr<at::Half>());
         }
@@ -457,12 +522,13 @@ std::tuple<torch::Tensor, torch::Tensor> v100_varlen_fwd(
     p.window_size_right = window_size_right;
     p.softcap = (float)softcap;
 
-    torch::Tensor alibi_c;
+    torch::Tensor alibi_c, s_aux_c, prefix_c;
     if (alibi_slopes_.has_value() && alibi_slopes_->defined()) {
         alibi_c = alibi_slopes_->to(torch::kFloat32).contiguous();
         p.alibi_slopes = alibi_c.data_ptr<float>();
         p.alibi_stride_b = (alibi_c.dim() == 2) ? alibi_c.stride(0) : 0;
     }
+    bind_s_aux_and_prefix_lens(p, q, s_aux_, prefix_lens_, s_aux_c, prefix_c);
     p.dropout_p = (float)dropout_p;
     p.rp_dropout = (dropout_p > 0.0) ? (1.0f / (1.0f - (float)dropout_p)) : 1.0f;
     p.philox_seed = (uint64_t)philox_seed;
@@ -516,7 +582,9 @@ std::tuple<torch::Tensor, torch::Tensor> v100_kvcache_append_fwd(
     int num_splits_override,
     c10::optional<torch::Tensor> k, c10::optional<torch::Tensor> v,
     c10::optional<torch::Tensor> k_scale_ = c10::nullopt,
-    c10::optional<torch::Tensor> v_scale_ = c10::nullopt
+    c10::optional<torch::Tensor> v_scale_ = c10::nullopt,
+    c10::optional<torch::Tensor> s_aux_ = c10::nullopt,
+    c10::optional<torch::Tensor> prefix_lens_ = c10::nullopt
 ) {
     TORCH_CHECK(q.dim() == 4 && k_cache.dim() == 4 && v_cache.dim() == 4, "4D tensors required");
     const c10::cuda::CUDAGuard device_guard(q.device());
@@ -560,12 +628,12 @@ std::tuple<torch::Tensor, torch::Tensor> v100_kvcache_append_fwd(
         p.N_kv = k_cache.size(1);
     }
 
-    if (k_cache.scalar_type() == torch::kInt8) {
-        TORCH_CHECK(!k.has_value() && !v.has_value(), "In-place append not supported for INT8 KV-cache");
-        bind_int8_kv_scales(p, q, k_cache, v_cache, k_scale_, v_scale_);
+    if (is_quant_kv_dtype(k_cache.scalar_type())) {
+        TORCH_CHECK(!k.has_value() && !v.has_value(), "In-place append not supported for quantized KV-cache");
+        bind_quant_kv_scales(p, q, k_cache, v_cache, k_scale_, v_scale_);
     } else {
         TORCH_CHECK(k_cache.scalar_type() == torch::kHalf && v_cache.scalar_type() == torch::kHalf,
-                    "KV-cache must be float16 or int8");
+                    "KV-cache must be float16, int8, float8_e4m3fn, or uint8");
         p.K = reinterpret_cast<const __half*>(k_cache.data_ptr<at::Half>());
         p.V = reinterpret_cast<const __half*>(v_cache.data_ptr<at::Half>());
     }
@@ -595,12 +663,13 @@ std::tuple<torch::Tensor, torch::Tensor> v100_kvcache_append_fwd(
     p.window_size_right = window_size_right;
     p.softcap = (float)softcap;
 
-    torch::Tensor alibi_c;
+    torch::Tensor alibi_c, s_aux_c, prefix_c;
     if (alibi_slopes_.has_value() && alibi_slopes_->defined()) {
         alibi_c = alibi_slopes_->to(torch::kFloat32).contiguous();
         p.alibi_slopes = alibi_c.data_ptr<float>();
         p.alibi_stride_b = (alibi_c.dim() == 2) ? alibi_c.stride(0) : 0;
     }
+    bind_s_aux_and_prefix_lens(p, q, s_aux_, prefix_lens_, s_aux_c, prefix_c);
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
@@ -656,11 +725,13 @@ std::tuple<torch::Tensor, torch::Tensor> v100_kvcache_fwd(
     bool return_lse,
     int num_splits_override,
     c10::optional<torch::Tensor> k_scale_ = c10::nullopt,
-    c10::optional<torch::Tensor> v_scale_ = c10::nullopt
+    c10::optional<torch::Tensor> v_scale_ = c10::nullopt,
+    c10::optional<torch::Tensor> s_aux_ = c10::nullopt,
+    c10::optional<torch::Tensor> prefix_lens_ = c10::nullopt
 ) {
     return v100_kvcache_append_fwd(q,k_cache,v_cache,cache_seqlens_,block_table_,softmax_scale,
         is_causal,window_size_left,window_size_right,softcap,alibi_slopes_,return_lse,
-        num_splits_override,c10::nullopt,c10::nullopt,k_scale_,v_scale_);
+        num_splits_override,c10::nullopt,c10::nullopt,k_scale_,v_scale_,s_aux_,prefix_lens_);
 }
 
 // Dense backward (BHSD or BSHD).
@@ -752,10 +823,16 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> v100_bwd(
     p.philox_offset = (uint64_t)philox_offset;
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+#if V100_FA_BUILD_BWD
     cudaError_t err = FUSED ? v100_fa::run_fused_bwd_sm70(p, stream)
                             : v100_fa::run_flash_attn_bwd_sm70(p, stream);
     TORCH_CHECK(err == cudaSuccess, "v100_flash_attn_bwd CUDA error: ", cudaGetErrorString(err));
     return {dq, dk, dv};
+#else
+    (void)stream;
+    TORCH_CHECK(false, "Backward pass disabled at build time (V100_FA_BUILD_BWD=0)");
+    return {dq, dk, dv};
+#endif
 }
 
 // Varlen backward.
@@ -834,9 +911,15 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> v100_varlen_bwd(
     p.philox_offset = (uint64_t)philox_offset;
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+#if V100_FA_BUILD_BWD
     cudaError_t err = v100_fa::run_flash_attn_bwd_sm70(p, stream);
     TORCH_CHECK(err == cudaSuccess, "v100_varlen_bwd CUDA error: ", cudaGetErrorString(err));
     return {dq, dk, dv};
+#else
+    (void)stream;
+    TORCH_CHECK(false, "Backward pass disabled at build time (V100_FA_BUILD_BWD=0)");
+    return {dq, dk, dv};
+#endif
 }
 
 // Keep the ordinary dense training step on the C++ autograd engine.
@@ -883,9 +966,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("softcap"), pybind11::arg("alibi_slopes"),
           pybind11::arg("return_lse"), pybind11::arg("num_splits_override"),
           pybind11::arg("k") = c10::nullopt, pybind11::arg("v") = c10::nullopt,
-          pybind11::arg("k_scale") = c10::nullopt, pybind11::arg("v_scale") = c10::nullopt);
+          pybind11::arg("k_scale") = c10::nullopt, pybind11::arg("v_scale") = c10::nullopt,
+          pybind11::arg("s_aux") = c10::nullopt, pybind11::arg("prefix_lens") = c10::nullopt);
     m.def("append_kv", &append_kv);
-    m.def("fwd",         &v100_fwd,         "V100 SM_70 FlashAttention-2/3 forward (+ FlashDecoding)");
+    m.def("fwd",         &v100_fwd,         "V100 SM_70 FlashAttention-2/3 forward (+ FlashDecoding)",
+          pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("v"),
+          pybind11::arg("softmax_scale"), pybind11::arg("is_causal"), pybind11::arg("layout_bshd"),
+          pybind11::arg("window_size_left"), pybind11::arg("window_size_right"), pybind11::arg("softcap"),
+          pybind11::arg("alibi_slopes"), pybind11::arg("dropout_p"),
+          pybind11::arg("philox_seed"), pybind11::arg("philox_offset"),
+          pybind11::arg("return_lse"), pybind11::arg("num_splits_override"),
+          pybind11::arg("s_aux") = c10::nullopt, pybind11::arg("prefix_lens") = c10::nullopt);
     m.def("varlen_graph_prep", &v100_varlen_graph_prep, "Device-side prep for FULL CUDA Graph persistent varlen",
           pybind11::arg("cu_seqlens_q"), pybind11::arg("num_seqs"),
           pybind11::arg("cu_m_blocks_out"), pybind11::arg("total_tiles_out"),
@@ -906,7 +997,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("graph_cu_m_blocks") = c10::nullopt,
           pybind11::arg("graph_total_tiles") = c10::nullopt,
           pybind11::arg("graph_tile_counter") = c10::nullopt,
-          pybind11::arg("graph_num_seqs") = c10::nullopt);
+          pybind11::arg("graph_num_seqs") = c10::nullopt,
+          pybind11::arg("s_aux") = c10::nullopt,
+          pybind11::arg("prefix_lens") = c10::nullopt);
     m.def("kvcache_fwd", &v100_kvcache_fwd, "V100 SM_70 FlashAttention-2/3 KV-cache / Paged forward",
           pybind11::arg("q"), pybind11::arg("k_cache"), pybind11::arg("v_cache"),
           pybind11::arg("cache_seqlens"), pybind11::arg("block_table"),
@@ -915,7 +1008,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("softcap"), pybind11::arg("alibi_slopes"),
           pybind11::arg("return_lse"), pybind11::arg("num_splits_override"),
           pybind11::arg("k_scale") = c10::nullopt,
-          pybind11::arg("v_scale") = c10::nullopt);
+          pybind11::arg("v_scale") = c10::nullopt,
+          pybind11::arg("s_aux") = c10::nullopt,
+          pybind11::arg("prefix_lens") = c10::nullopt);
     m.def("bwd_fused",   &v100_bwd<true>);
     m.def("bwd",         &v100_bwd<false>,         "V100 SM_70 FlashAttention-2/3 backward");
     m.def("varlen_bwd",  &v100_varlen_bwd,  "V100 SM_70 FlashAttention-2/3 varlen backward");

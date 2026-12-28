@@ -100,7 +100,7 @@ flash_attn_fwd_persistent_varlen_kernel(
             return (NUM_BUCKETS - 1) - bkt;
         };
 
-        auto tile_kv_work = [&](int cur_Nq, int cur_Nkv, int q_blk) -> int {
+        auto tile_kv_work = [&](int b, int cur_Nq, int cur_Nkv, int q_blk) -> int {
             int q_start = q_blk * BR;
             int causal_off = p.causal_bottom_right ? (cur_Nkv - cur_Nq) : 0;
             int kv_start_blk = 0;
@@ -113,6 +113,11 @@ flash_attn_fwd_persistent_varlen_kernel(
             int kv_end = cur_Nkv;
             if (IS_CAUSAL || (HAS_FEATURES && p.window_size_right >= 0)) {
                 int max_k = q_start + BR - 1 + causal_off + (IS_CAUSAL ? 0 : p.window_size_right) + 1;
+                if constexpr (HAS_FEATURES) {
+                    if (IS_CAUSAL && p.prefix_lens != nullptr && p.prefix_lens[b] > max_k) {
+                        max_k = p.prefix_lens[b];
+                    }
+                }
                 if (max_k < kv_end) kv_end = max_k;
             }
             int kv_end_blk = (kv_end > 0) ? ((kv_end + BC - 1) / BC) : 0;
@@ -131,7 +136,7 @@ flash_attn_fwd_persistent_varlen_kernel(
             }
             int n_q_blks = (cur_Nq + BR - 1) / BR;
             for (int qb = 0; qb < n_q_blks; ++qb) {
-                int w = tile_kv_work(cur_Nq, cur_Nkv, qb);
+                int w = tile_kv_work(b, cur_Nq, cur_Nkv, qb);
                 int bkt = bucket_of(w);
                 atomicAdd(&s_ctrl[bkt], 1u);
             }
@@ -161,7 +166,7 @@ flash_attn_fwd_persistent_varlen_kernel(
             }
             int n_q_blks = (cur_Nq + BR - 1) / BR;
             for (int qb = n_q_blks - 1; qb >= 0; --qb) {
-                int w = tile_kv_work(cur_Nq, cur_Nkv, qb);
+                int w = tile_kv_work(b, cur_Nq, cur_Nkv, qb);
                 int bkt = bucket_of(w);
                 uint32_t pos = atomicAdd(&s_ctrl[NUM_BUCKETS + bkt], 1u);
                 if (pos < kPersistentFwdMaxItems) {
@@ -212,6 +217,7 @@ flash_attn_fwd_persistent_varlen_kernel(
     }
 }
 
+#ifdef V100_FA_DEFINE_GRAPH_PREP
 // Lightweight 1-CTA device-side prep kernel for FULL CUDA Graph persistent varlen.
 // Computes cu_m_blocks[0..B], total_tiles[0] = cu_m_blocks[B] * num_heads, and zeroes tile_counters[0..num_layers-1].
 __global__ void prepare_persistent_varlen_metadata_kernel(
@@ -262,6 +268,7 @@ inline cudaError_t launch_varlen_graph_prep_sm70(
     );
     return cudaGetLastError();
 }
+#endif
 
 // Graph-Safe persistent varlen kernel: fixed grid (80 * MIN_BLOCKS), all dynamic metadata in device memory.
 template <
@@ -277,9 +284,9 @@ template <
     bool WIDE_V = false,
     bool SWIZZLE_K = true,
     bool COMPACT = (D_PAD == 256 && BC == 16),
-    bool IS_INT8_KV = false
+    KVDtype KV_DTYPE = KVDtype::FP16
 >
-__global__ void __launch_bounds__(NUM_WARPS * 32, (IS_INT8_KV && D_PAD == 64 && MIN_BLOCKS >= 3) ? 2 : ((MIN_BLOCKS >= 6) ? 4 : ((MIN_BLOCKS >= 4 && D_PAD <= 80) ? 3 : MIN_BLOCKS)))
+__global__ void __launch_bounds__(NUM_WARPS * 32, (KV_DTYPE != KVDtype::FP16 && D_PAD == 64 && MIN_BLOCKS >= 3) ? 2 : ((MIN_BLOCKS >= 6) ? 4 : ((MIN_BLOCKS >= 4 && D_PAD <= 80) ? 3 : MIN_BLOCKS)))
 flash_attn_fwd_graph_varlen_kernel(const FlashAttnFwdParams p) {
     extern __shared__ __half smem[];
     uint32_t* s_ctrl = reinterpret_cast<uint32_t*>(smem);
@@ -321,7 +328,7 @@ flash_attn_fwd_graph_varlen_kernel(const FlashAttnFwdParams p) {
         int q_blk = m_global - p.graph_cu_m_blocks[b];
 
         flash_attn_fwd_tile_body<D_PAD, BC, NUM_WARPS, IS_CAUSAL, EXACT_D, HAS_FEATURES,
-                                 IS_PAGED, SEPARATE_KV, WIDE_V, SWIZZLE_K, 0, COMPACT, false, IS_INT8_KV>(
+                                 IS_PAGED, SEPARATE_KV, WIDE_V, SWIZZLE_K, 0, COMPACT, false, KV_DTYPE>(
             p, smem, b, h_q, q_blk, nullptr, nullptr
         );
         __syncthreads();

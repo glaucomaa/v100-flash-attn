@@ -13,6 +13,12 @@ inline uint32_t* decode_workspace_counters(float* partial, size_t elements) {
     return reinterpret_cast<uint32_t*>(partial + elements / 2);
 }
 
+enum class KVDtype : int {
+    FP16 = 0,
+    INT8_PTH = 1,
+    FP8_E4M3 = 2,
+};
+
 struct FlashAttnFwdParams {
     const __half* __restrict__ Q;
     const __half* __restrict__ K;
@@ -80,6 +86,11 @@ struct FlashAttnFwdParams {
     const int32_t* __restrict__ graph_total_tiles;  // [1] total active (b, q_blk, h_q) tiles
     uint32_t*      __restrict__ graph_tile_counter; // [1] per-layer atomic work counter
     const int32_t* __restrict__ graph_num_seqs;     // [1] actual batch size B (<= max_B)
+
+    // Optional Attention Sinks (s_aux [H_q] FP32), Prefix-LM (prefix_lens [B] INT32), and KV dtype
+    const float*   __restrict__ s_aux;       // nullptr or [H_q] FP32 sink logit per head
+    const int32_t* __restrict__ prefix_lens; // nullptr or [B] INT32 bidirectional prefix length
+    int kv_dtype;                            // 0 = FP16, 1 = INT8_PTH, 2 = FP8_E4M3
 };
 
 struct FlashAttnBwdParams {
@@ -131,6 +142,13 @@ struct FlashAttnBwdParams {
 };
 
 cudaError_t run_flash_attn_fwd_sm70(const FlashAttnFwdParams& p, cudaStream_t stream = 0);
+cudaError_t run_flash_attn_fwd_d64_sm70(const FlashAttnFwdParams& p, cudaStream_t stream = 0);
+cudaError_t run_flash_attn_fwd_d128_sm70(const FlashAttnFwdParams& p, cudaStream_t stream = 0);
+cudaError_t run_flash_attn_fwd_d256_sm70(const FlashAttnFwdParams& p, cudaStream_t stream = 0);
+cudaError_t run_flash_decoding_fp16_sm70(const FlashAttnFwdParams& p, float* O_partial, float* LSE_partial,
+                                         int num_splits, cudaStream_t stream = 0, uint32_t* counters = nullptr);
+cudaError_t run_flash_decoding_quant_sm70(const FlashAttnFwdParams& p, float* O_partial, float* LSE_partial,
+                                          int num_splits, cudaStream_t stream = 0);
 
 cudaError_t run_varlen_graph_prep_sm70(
     const int32_t* cu_seqlens_q,

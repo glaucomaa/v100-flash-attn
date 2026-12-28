@@ -63,7 +63,7 @@ struct PackedFwdArgs {
     static bool supports(const FlashAttnFwdParams& p) {
         if (p.cu_seqlens_q || p.cu_seqlens_k || p.alibi_slopes || p.softcap ||
             p.dropout_p || p.window_size_left >= 0 || (!p.is_causal && p.window_size_right >= 0) ||
-            p.k_scales || p.v_scales)
+            p.k_scales || p.v_scales || p.s_aux || p.prefix_lens || p.kv_dtype != 0)
             return false;
         if (p.L && (p.l_stride_n != 1 || p.l_stride_h != p.N_q ||
                     p.l_stride_b != int64_t(p.H_q)*p.N_q)) return false;
@@ -128,7 +128,8 @@ struct PackedFwdArgsInt8 {
     static bool supports(const FlashAttnFwdParams& p) {
         if (!p.block_table || !p.k_scales || !p.v_scales) return false;
         if (p.cu_seqlens_q || p.cu_seqlens_k || p.alibi_slopes || p.softcap ||
-            p.dropout_p || p.window_size_left >= 0 || (!p.is_causal && p.window_size_right >= 0))
+            p.dropout_p || p.window_size_left >= 0 || (!p.is_causal && p.window_size_right >= 0) ||
+            p.s_aux || p.prefix_lens)
             return false;
         if (p.L && (p.l_stride_n != 1 || p.l_stride_h != p.N_q ||
                     p.l_stride_b != int64_t(p.H_q)*p.N_q)) return false;

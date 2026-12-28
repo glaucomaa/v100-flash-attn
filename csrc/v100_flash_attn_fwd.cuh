@@ -22,7 +22,7 @@ template <
     int PACK_G = 0,
     bool COMPACT = (D_PAD == 256 && BC == 16),
     bool FULL_INT = false,
-    bool IS_INT8_KV = false
+    KVDtype KV_DTYPE = KVDtype::FP16
 >
 __device__ __forceinline__ void flash_attn_fwd_tile_body(
     const FlashAttnFwdParams& p,
@@ -90,13 +90,15 @@ __device__ __forceinline__ void flash_attn_fwd_tile_body(
     const int q_start = PACK_G ? 0 : q_block_idx * BR;
     if (q_start >= cur_Nq) return;
 
+    constexpr bool IS_Q8_KV = (KV_DTYPE != KVDtype::FP16);
+    constexpr bool IS_FP8_KV = (KV_DTYPE == KVDtype::FP8_E4M3);
     const __half* Q_ptr = p.Q + q_off;
     const __half* K_ptr = p.K + k_off;
     const __half* V_ptr = p.V + v_off;
-    const int8_t* K_i8_ptr = IS_INT8_KV ? (reinterpret_cast<const int8_t*>(p.K) + k_off) : nullptr;
-    const int8_t* V_i8_ptr = IS_INT8_KV ? (reinterpret_cast<const int8_t*>(p.V) + v_off) : nullptr;
-    const float* K_sc_ptr = IS_INT8_KV ? (p.k_scales + (int64_t)h_kv * p.k_scale_stride_h) : nullptr;
-    const float* V_sc_ptr = IS_INT8_KV ? (p.v_scales + (int64_t)h_kv * p.v_scale_stride_h) : nullptr;
+    const int8_t* K_i8_ptr = IS_Q8_KV ? (reinterpret_cast<const int8_t*>(p.K) + k_off) : nullptr;
+    const int8_t* V_i8_ptr = IS_Q8_KV ? (reinterpret_cast<const int8_t*>(p.V) + v_off) : nullptr;
+    const float* K_sc_ptr = IS_Q8_KV ? (p.k_scales + (int64_t)h_kv * p.k_scale_stride_h) : nullptr;
+    const float* V_sc_ptr = IS_Q8_KV ? (p.v_scales + (int64_t)h_kv * p.v_scale_stride_h) : nullptr;
     const int32_t* block_table_b = IS_PAGED ? (p.block_table + (int64_t)b * p.block_table_stride_b) : nullptr;
 
     // Load Q tile [BR x D_PAD] into SMEM once
@@ -120,6 +122,7 @@ __device__ __forceinline__ void flash_attn_fwd_tile_body(
     const int causal_offset = p.causal_bottom_right ? (cur_Nkv - cur_Nq) : 0;
     const int win_left  = HAS_FEATURES ? p.window_size_left : -1;
     const int win_right = IS_CAUSAL ? 0 : (HAS_FEATURES ? p.window_size_right : -1);
+    const int prefix_len = (HAS_FEATURES && p.prefix_lens != nullptr) ? p.prefix_lens[b] : 0;
 
     int kv_blk_start = 0;
     if constexpr (HAS_FEATURES) {
@@ -131,6 +134,9 @@ __device__ __forceinline__ void flash_attn_fwd_tile_body(
     int kv_end = cur_Nkv;
     if (IS_CAUSAL || (HAS_FEATURES && win_right >= 0)) {
         int max_k_blk = q_start + BR - 1 + causal_offset + (IS_CAUSAL ? 0 : win_right) + 1;
+        if constexpr (HAS_FEATURES) {
+            if (IS_CAUSAL && prefix_len > max_k_blk) max_k_blk = prefix_len;
+        }
         if (max_k_blk < kv_end) kv_end = max_k_blk;
     }
     int kv_blk_end = (kv_end > 0) ? ((kv_end + BC - 1) / BC) : 0;
@@ -143,9 +149,9 @@ __device__ __forceinline__ void flash_attn_fwd_tile_body(
     // Preload first K tile
     if (kv_blk_start < kv_blk_end) {
         float4 k0_regs[KV_REGS];
-        if constexpr (IS_INT8_KV) {
+        if constexpr (IS_Q8_KV) {
             static_assert(IS_PAGED && EXACT_D);
-            load_paged_int8_tile_g2r<BC, D_PAD, NUM_THREADS>(
+            load_paged_q8_tile_g2r<BC, D_PAD, NUM_THREADS, IS_FP8_KV>(
                 k0_regs, K_i8_ptr, K_sc_ptr, block_table_b, p.page_block_size,
                 p.k_stride_block, p.k_stride_n, p.k_scale_stride_block, p.k_scale_stride_n,
                 kv_blk_start * BC, cur_Nkv, tid
@@ -210,8 +216,8 @@ __device__ __forceinline__ void flash_attn_fwd_tile_body(
 
         // Prefetch V[kv_blk] into registers (overlapped with QK^T!)
         float4 prefetch_regs[KV_REGS];
-        if constexpr (IS_INT8_KV) {
-            load_paged_int8_tile_g2r<BC, D_PAD, NUM_THREADS>(
+        if constexpr (IS_Q8_KV) {
+            load_paged_q8_tile_g2r<BC, D_PAD, NUM_THREADS, IS_FP8_KV>(
                 prefetch_regs, V_i8_ptr, V_sc_ptr, block_table_b, p.page_block_size,
                 p.v_stride_block, p.v_stride_n, p.v_scale_stride_block, p.v_scale_stride_n,
                 kv_start, cur_Nkv, tid
@@ -329,11 +335,12 @@ __device__ __forceinline__ void flash_attn_fwd_tile_body(
 
         if (need_bound_mask || need_right_mask || need_left_mask) {
             const int c_off = (t & 2);
+            const int pref_lim = (HAS_FEATURES && IS_CAUSAL) ? (prefix_len - 1) : -1;
             const int rlim_r0 = (IS_CAUSAL || (HAS_FEATURES && win_right >= 0))
-                                    ? min(cur_Nkv - 1, g_r0 + causal_offset + (IS_CAUSAL ? 0 : win_right))
+                                    ? min(cur_Nkv - 1, max(g_r0 + causal_offset + (IS_CAUSAL ? 0 : win_right), pref_lim))
                                     : (cur_Nkv - 1);
             const int rlim_r1 = (IS_CAUSAL || (HAS_FEATURES && win_right >= 0))
-                                    ? min(cur_Nkv - 1, g_r1 + causal_offset + (IS_CAUSAL ? 0 : win_right))
+                                    ? min(cur_Nkv - 1, max(g_r1 + causal_offset + (IS_CAUSAL ? 0 : win_right), pref_lim))
                                     : (cur_Nkv - 1);
             const int llim_r0 = (HAS_FEATURES && win_left >= 0) ? (g_r0 + causal_offset - win_left) : 0;
             const int llim_r1 = (HAS_FEATURES && win_left >= 0) ? (g_r1 + causal_offset - win_left) : 0;
@@ -432,8 +439,8 @@ __device__ __forceinline__ void flash_attn_fwd_tile_body(
 
         // Prefetch K[kv_blk + 1] into registers (overlapped with PV!)
         if (!FULL_INT && kv_blk + 1 < kv_blk_end) {
-            if constexpr (IS_INT8_KV) {
-                load_paged_int8_tile_g2r<BC, D_PAD, NUM_THREADS>(
+            if constexpr (IS_Q8_KV) {
+                load_paged_q8_tile_g2r<BC, D_PAD, NUM_THREADS, IS_FP8_KV>(
                     prefetch_regs, K_i8_ptr, K_sc_ptr, block_table_b, p.page_block_size,
                     p.k_stride_block, p.k_stride_n, p.k_scale_stride_block, p.k_scale_stride_n,
                     (kv_blk + 1) * BC, cur_Nkv, tid
@@ -506,8 +513,29 @@ __device__ __forceinline__ void flash_attn_fwd_tile_body(
     const int g_r1 = g_r0 + 2;
     const int c_off = (t & 2);
 
-    const float inv_l0 = (l_r0 > 0.0f) ? (1.0f / l_r0) : 0.0f;
-    const float inv_l1 = (l_r1 > 0.0f) ? (1.0f / l_r1) : 0.0f;
+    const float eff_scale = (HAS_FEATURES && (use_softcap || alibi_slope != 0.0f)) ? 1.0f : p.softmax_scale;
+    float inv_l0 = (l_r0 > 0.0f) ? (1.0f / l_r0) : 0.0f;
+    float inv_l1 = (l_r1 > 0.0f) ? (1.0f / l_r1) : 0.0f;
+    float lse_r0 = (l_r0 > 0.0f) ? (m_r0 * eff_scale + logf(l_r0)) : -1e30f;
+    float lse_r1 = (l_r1 > 0.0f) ? (m_r1 * eff_scale + logf(l_r1)) : -1e30f;
+    if constexpr (HAS_FEATURES) {
+        if (p.s_aux != nullptr) {
+            const float sink = p.s_aux[h_q];
+            float m0_nat = (l_r0 > 0.0f) ? (m_r0 * eff_scale) : -1e30f;
+            float m0_new = fmaxf(m0_nat, sink);
+            float a0 = (l_r0 > 0.0f) ? expf(m0_nat - m0_new) : 0.0f;
+            float l0_new = l_r0 * a0 + expf(sink - m0_new);
+            inv_l0 = (l0_new > 0.0f) ? (a0 / l0_new) : 0.0f;
+            lse_r0 = (l0_new > 0.0f) ? (m0_new + logf(l0_new)) : -1e30f;
+
+            float m1_nat = (l_r1 > 0.0f) ? (m_r1 * eff_scale) : -1e30f;
+            float m1_new = fmaxf(m1_nat, sink);
+            float a1 = (l_r1 > 0.0f) ? expf(m1_nat - m1_new) : 0.0f;
+            float l1_new = l_r1 * a1 + expf(sink - m1_new);
+            inv_l1 = (l1_new > 0.0f) ? (a1 / l1_new) : 0.0f;
+            lse_r1 = (l1_new > 0.0f) ? (m1_new + logf(l1_new)) : -1e30f;
+        }
+    }
 
     if constexpr (PACK_G) {
         #pragma unroll
@@ -578,16 +606,15 @@ __device__ __forceinline__ void flash_attn_fwd_tile_body(
 
     // Store LSE = m_r * eff_scale + logf(l_r) once per row (only qp_k==0 and (t&2)==0!)
     if (p.L != nullptr && qp_k == 0 && !is_hi_t && (!COMPACT || qp_m == 0)) {
-        const float eff_scale = (HAS_FEATURES && (use_softcap || alibi_slope != 0.0f)) ? 1.0f : p.softmax_scale;
         int64_t l_off = (p.cu_seqlens_q != nullptr)
                             ? ((int64_t)p.cu_seqlens_q[b] * p.l_stride_n + (int64_t)h_q * p.l_stride_h)
                             : ((int64_t)b * p.l_stride_b + (int64_t)h_q * p.l_stride_h);
         float* L_ptr = p.L + l_off;
         if (g_r0 < cur_Nq) {
-            L_ptr[(int64_t)g_r0 * p.l_stride_n] = (l_r0 > 0.0f) ? (m_r0 * eff_scale + logf(l_r0)) : -1e30f;
+            L_ptr[(int64_t)g_r0 * p.l_stride_n] = lse_r0;
         }
         if (g_r1 < cur_Nq) {
-            L_ptr[(int64_t)g_r1 * p.l_stride_n] = (l_r1 > 0.0f) ? (m_r1 * eff_scale + logf(l_r1)) : -1e30f;
+            L_ptr[(int64_t)g_r1 * p.l_stride_n] = lse_r1;
         }
     }
 }
@@ -607,7 +634,7 @@ template <
     int PACK_G = 0,
     bool COMPACT = (D_PAD == 256 && BC == 16),
     typename Payload = FlashAttnFwdParams,
-    bool IS_INT8_KV = false
+    KVDtype KV_DTYPE = KVDtype::FP16
 >
 __global__ void __launch_bounds__(NUM_WARPS * 32, MIN_BLOCKS)
 flash_attn_fwd_sm70_kernel(const Payload args, float* partial = nullptr, float* partial_lse = nullptr) {
@@ -620,7 +647,7 @@ flash_attn_fwd_sm70_kernel(const Payload args, float* partial = nullptr, float* 
     const int b = bh / p.H_q;
     const int h_q = bh % p.H_q;
     flash_attn_fwd_tile_body<D_PAD, BC, NUM_WARPS, IS_CAUSAL, EXACT_D, HAS_FEATURES,
-                             IS_PAGED, SEPARATE_KV, WIDE_V, SWIZZLE_K, PACK_G, COMPACT, FULL_INT, IS_INT8_KV>(
+                             IS_PAGED, SEPARATE_KV, WIDE_V, SWIZZLE_K, PACK_G, COMPACT, FULL_INT, KV_DTYPE>(
         p, smem, b, h_q, q_block_idx, partial, partial_lse
     );
 }
@@ -633,8 +660,9 @@ namespace v100_fa {
 
 // Forward host dispatcher.
 template <int D_PAD, int BC, int NUM_WARPS, bool EXACT_D, bool HAS_FEATURES, bool IS_PAGED, int MIN_BLOCKS,
-          bool SEPARATE_KV = false, bool WIDE_V = false, bool WIDE_CAUSAL = WIDE_V, bool IS_INT8_KV = false>
+          bool SEPARATE_KV = false, bool WIDE_V = false, bool WIDE_CAUSAL = WIDE_V, KVDtype KV_DTYPE = KVDtype::FP16>
 inline cudaError_t dispatch_fwd_causal(const FlashAttnFwdParams& p, cudaStream_t stream) {
+    constexpr bool IS_Q8_KV = (KV_DTYPE != KVDtype::FP16);
     constexpr int BR = NUM_WARPS * (D_PAD == 256 && BC == 16 ? 8 : 16);
     constexpr int SMEM_BYTES = (BR + (SEPARATE_KV ? 2 : 1) * BC) * (D_PAD + 8) * sizeof(__half);
     const int max_q_blks = (p.N_q + BR - 1) / BR;
@@ -644,14 +672,14 @@ inline cudaError_t dispatch_fwd_causal(const FlashAttnFwdParams& p, cudaStream_t
     if constexpr (EXACT_D && (D_PAD == 64 || D_PAD == 128 || D_PAD == 256)) {
         if (p.graph_cu_m_blocks != nullptr && p.graph_total_tiles != nullptr && p.graph_tile_counter != nullptr) {
             constexpr bool compact = D_PAD == 256 && BC == 16;
-            constexpr int graph_min_blocks = (IS_INT8_KV && D_PAD == 64 && MIN_BLOCKS >= 3)
+            constexpr int graph_min_blocks = (IS_Q8_KV && D_PAD == 64 && MIN_BLOCKS >= 3)
                 ? 2 : ((MIN_BLOCKS >= 6) ? 4 : ((MIN_BLOCKS >= 4 && D_PAD <= 80) ? 3 : MIN_BLOCKS));
             const int ctas = 80 * graph_min_blocks;
             auto gk = p.is_causal
                 ? flash_attn_fwd_graph_varlen_kernel<D_PAD,BC,NUM_WARPS,true,EXACT_D,HAS_FEATURES,
-                      IS_PAGED,MIN_BLOCKS,SEPARATE_KV,WIDE_CAUSAL,true,compact,IS_INT8_KV>
+                      IS_PAGED,MIN_BLOCKS,SEPARATE_KV,WIDE_CAUSAL,true,compact,KV_DTYPE>
                 : flash_attn_fwd_graph_varlen_kernel<D_PAD,BC,NUM_WARPS,false,EXACT_D,HAS_FEATURES,
-                      IS_PAGED,MIN_BLOCKS,SEPARATE_KV,WIDE_V,true,compact,IS_INT8_KV>;
+                      IS_PAGED,MIN_BLOCKS,SEPARATE_KV,WIDE_V,true,compact,KV_DTYPE>;
             if constexpr (SMEM_BYTES > 49152)
                 cudaFuncSetAttribute(gk, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
             gk<<<dim3(ctas), block, SMEM_BYTES, stream>>>(p);
@@ -660,7 +688,7 @@ inline cudaError_t dispatch_fwd_causal(const FlashAttnFwdParams& p, cudaStream_t
     }
 
     // Persistent longest-KV-first work-stealing scheduler for unbalanced / mixed varlen batches.
-    if constexpr (!IS_INT8_KV) {
+    if constexpr (!IS_Q8_KV) {
         const int pv_mode = persistent_varlen_mode();
         const bool varlen_unbalanced =
             (p.total_q > 0 && int64_t(p.B) * p.N_q * 4 > int64_t(p.total_q) * 5) ||
@@ -697,14 +725,14 @@ inline cudaError_t dispatch_fwd_causal(const FlashAttnFwdParams& p, cudaStream_t
         constexpr bool compact = D_PAD == 256 && BC == 16;
         auto k = p.is_causal
             ? flash_attn_fwd_sm70_kernel<D_PAD,BC,NUM_WARPS,true,EXACT_D,HAS_FEATURES,
-                  IS_PAGED,MIN_BLOCKS,SEPARATE_KV,WIDE_CAUSAL,true,0,compact,Payload,IS_INT8_KV>
+                  IS_PAGED,MIN_BLOCKS,SEPARATE_KV,WIDE_CAUSAL,true,0,compact,Payload,KV_DTYPE>
             : flash_attn_fwd_sm70_kernel<D_PAD,BC,NUM_WARPS,false,EXACT_D,HAS_FEATURES,
-                  IS_PAGED,MIN_BLOCKS,SEPARATE_KV,WIDE_V,true,0,compact,Payload,IS_INT8_KV>;
+                  IS_PAGED,MIN_BLOCKS,SEPARATE_KV,WIDE_V,true,0,compact,Payload,KV_DTYPE>;
         if constexpr (SMEM_BYTES > 49152)
             cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
         k<<<grid,block,SMEM_BYTES,stream>>>(args,nullptr,nullptr);
     };
-    if constexpr (EXACT_D && !HAS_FEATURES && !IS_PAGED && !IS_INT8_KV) {
+    if constexpr (EXACT_D && !HAS_FEATURES && !IS_PAGED && !IS_Q8_KV) {
         const bool full_offsets = D_PAD != 256 ||
             (p.N_q > 0 && p.N_q % BC == 0 && p.q_stride_n >= 0 &&
              p.q_stride_n <= (INT32_MAX - D_PAD) / p.N_q);
@@ -716,35 +744,41 @@ inline cudaError_t dispatch_fwd_causal(const FlashAttnFwdParams& p, cudaStream_t
     return cudaGetLastError();
 }
 
-inline cudaError_t launch_flash_attn_fwd_sm70(const FlashAttnFwdParams& p, cudaStream_t stream = 0) {
-    const bool has_feat = (p.window_size_left >= 0) ||
-                          (!p.is_causal && p.window_size_right >= 0) ||
-                          (p.softcap > 0.0f) ||
-                          (p.alibi_slopes != nullptr) ||
-                          (p.dropout_p > 0.0f);
+inline bool fwd_has_features(const FlashAttnFwdParams& p) {
+    return (p.window_size_left >= 0) ||
+           (!p.is_causal && p.window_size_right >= 0) ||
+           (p.softcap > 0.0f) ||
+           (p.alibi_slopes != nullptr) ||
+           (p.dropout_p > 0.0f) ||
+           (p.s_aux != nullptr) ||
+           (p.prefix_lens != nullptr);
+}
+
+inline KVDtype resolve_kv_dtype(const FlashAttnFwdParams& p) {
+    if (p.kv_dtype == int(KVDtype::FP8_E4M3)) return KVDtype::FP8_E4M3;
+    if (p.kv_dtype == int(KVDtype::INT8_PTH) || p.k_scales != nullptr) return KVDtype::INT8_PTH;
+    return KVDtype::FP16;
+}
+
+inline cudaError_t launch_flash_attn_fwd_d64_sm70(const FlashAttnFwdParams& p, cudaStream_t stream = 0) {
+    const bool has_feat = fwd_has_features(p);
     const bool is_paged = (p.block_table != nullptr);
-    const bool is_int8_kv = (p.k_scales != nullptr);
-
-    if (is_int8_kv) {
-        if (!is_paged || p.v_scales == nullptr) return cudaErrorNotSupported;
-        if (p.D == 64) {
-            if (!has_feat) return dispatch_fwd_causal<64, 32, 4, true, false, true, 3, false, false, true, true>(p, stream);
-            return                dispatch_fwd_causal<64, 32, 4, true, true,  true, 2, false, false, false, true>(p, stream);
-        } else if (p.D == 128) {
-            if (!has_feat) return dispatch_fwd_causal<128, 16, 4, true, false, true, 3, false, false, false, true>(p, stream);
-            return                dispatch_fwd_causal<128, 16, 4, true, true,  true, 2, false, false, false, true>(p, stream);
-        } else if (p.D == 256) {
-            if (!has_feat) return dispatch_fwd_causal<256, 16, 4, true, false, true, 2, false, true,  true,  true>(p, stream);
-            return                dispatch_fwd_causal<256, 16, 4, true, true,  true, 1, false, false, false, true>(p, stream);
+    const KVDtype kv_dt = resolve_kv_dtype(p);
+    if (kv_dt != KVDtype::FP16) {
+        if (!is_paged || p.k_scales == nullptr || p.v_scales == nullptr || p.D != 64) return cudaErrorNotSupported;
+        if (kv_dt == KVDtype::FP8_E4M3) {
+            if (!has_feat) return dispatch_fwd_causal<64, 32, 4, true, false, true, 2, false, false, true,  KVDtype::FP8_E4M3>(p, stream);
+            return                dispatch_fwd_causal<64, 32, 4, true, true,  true, 2, false, false, false, KVDtype::FP8_E4M3>(p, stream);
         }
-        return cudaErrorNotSupported;
+        if (!has_feat) return dispatch_fwd_causal<64, 32, 4, true, false, true, 3, false, false, true,  KVDtype::INT8_PTH>(p, stream);
+        return                dispatch_fwd_causal<64, 32, 4, true, true,  true, 2, false, false, false, KVDtype::INT8_PTH>(p, stream);
     }
-
     if (p.D == 32) {
         if (!has_feat && !is_paged) return dispatch_fwd_causal<32, 64, 4, true, false, false, 3>(p, stream);
         if (is_paged)               return dispatch_fwd_causal<32, 64, 4, true, true,  true,  2>(p, stream);
         return                             dispatch_fwd_causal<32, 64, 4, true, true,  false, 2>(p, stream);
-    } else if (p.D == 64) {
+    }
+    if (p.D == 64) {
 #if defined(V100_FA_SEPARATE_KV)
         if (!has_feat && !is_paged) return dispatch_fwd_causal<64,32,8,true,false,false,2,true,true>(p, stream);
 #elif defined(V100_FA_WIDE_V)
@@ -754,7 +788,24 @@ inline cudaError_t launch_flash_attn_fwd_sm70(const FlashAttnFwdParams& p, cudaS
         if (!has_feat && is_paged)  return dispatch_fwd_causal<64, 32, 4, true, false, true,  3, false, false, true>(p, stream);
         if (is_paged)               return dispatch_fwd_causal<64, 32, 4, true, true,  true,  2>(p, stream);
         return                             dispatch_fwd_causal<64, 32, 4, true, true,  false, 2>(p, stream);
-    } else if (p.D == 80 || p.D == 96) {
+    }
+    return cudaErrorNotSupported;
+}
+
+inline cudaError_t launch_flash_attn_fwd_d128_sm70(const FlashAttnFwdParams& p, cudaStream_t stream = 0) {
+    const bool has_feat = fwd_has_features(p);
+    const bool is_paged = (p.block_table != nullptr);
+    const KVDtype kv_dt = resolve_kv_dtype(p);
+    if (kv_dt != KVDtype::FP16) {
+        if (!is_paged || p.k_scales == nullptr || p.v_scales == nullptr || p.D != 128) return cudaErrorNotSupported;
+        if (kv_dt == KVDtype::FP8_E4M3) {
+            if (!has_feat) return dispatch_fwd_causal<128, 16, 4, true, false, true, 2, false, false, false, KVDtype::FP8_E4M3>(p, stream);
+            return                dispatch_fwd_causal<128, 16, 4, true, true,  true, 2, false, false, false, KVDtype::FP8_E4M3>(p, stream);
+        }
+        if (!has_feat) return dispatch_fwd_causal<128, 16, 4, true, false, true, 3, false, false, false, KVDtype::INT8_PTH>(p, stream);
+        return                dispatch_fwd_causal<128, 16, 4, true, true,  true, 2, false, false, false, KVDtype::INT8_PTH>(p, stream);
+    }
+    if (p.D == 80 || p.D == 96) {
         auto native = [&](auto tag) {
             constexpr int D = decltype(tag)::value;
             constexpr int N = D == 80 ? 64 : 32;
@@ -767,7 +818,8 @@ inline cudaError_t launch_flash_attn_fwd_sm70(const FlashAttnFwdParams& p, cudaS
         };
         return p.D == 80 ? native(std::integral_constant<int, 80>{})
                          : native(std::integral_constant<int, 96>{});
-    } else if (p.D == 128) {
+    }
+    if (p.D == 128) {
 #if defined(V100_FA_WIDE_V)
         if (!has_feat && !is_paged) return dispatch_fwd_causal<128,32,8,true,false,false,2,false,true>(p, stream);
 #endif
@@ -775,17 +827,48 @@ inline cudaError_t launch_flash_attn_fwd_sm70(const FlashAttnFwdParams& p, cudaS
         if (!has_feat && is_paged)  return dispatch_fwd_causal<128, 16, 4, true, false, true,  3>(p, stream);
         if (is_paged)               return dispatch_fwd_causal<128, 16, 4, true, true,  true,  2>(p, stream);
         return                             dispatch_fwd_causal<128, 16, 4, true, true,  false, 2>(p, stream);
-    } else if (p.D > 64 && p.D < 128 && (p.D % 8 == 0)) {
+    }
+    if (p.D > 64 && p.D < 128 && (p.D % 8 == 0)) {
         // Covers D=72, 88, 104, 112, 120 via padded SMEM D_PAD=128
         if (is_paged) return dispatch_fwd_causal<128, 16, 4, false, true, true,  2>(p, stream);
         if (!has_feat) return dispatch_fwd_causal<128, 16, 4, false, false, false, 2>(p, stream);
         return               dispatch_fwd_causal<128, 16, 4, false, true, false, 2>(p, stream);
-    } else if (p.D == 256) {
+    }
+    return cudaErrorNotSupported;
+}
+
+inline cudaError_t launch_flash_attn_fwd_d256_sm70(const FlashAttnFwdParams& p, cudaStream_t stream = 0) {
+    const bool has_feat = fwd_has_features(p);
+    const bool is_paged = (p.block_table != nullptr);
+    const KVDtype kv_dt = resolve_kv_dtype(p);
+    if (kv_dt != KVDtype::FP16) {
+        if (!is_paged || p.k_scales == nullptr || p.v_scales == nullptr || p.D != 256) return cudaErrorNotSupported;
+        if (kv_dt == KVDtype::FP8_E4M3) {
+            if (!has_feat) return dispatch_fwd_causal<256, 16, 4, true, false, true, 2, false, true,  true,  KVDtype::FP8_E4M3>(p, stream);
+            return                dispatch_fwd_causal<256, 16, 4, true, true,  true, 1, false, false, false, KVDtype::FP8_E4M3>(p, stream);
+        }
+        if (!has_feat) return dispatch_fwd_causal<256, 16, 4, true, false, true, 2, false, true,  true,  KVDtype::INT8_PTH>(p, stream);
+        return                dispatch_fwd_causal<256, 16, 4, true, true,  true, 1, false, false, false, KVDtype::INT8_PTH>(p, stream);
+    }
+    if (p.D == 256) {
         if (!has_feat && is_paged)  return dispatch_fwd_causal<256, 16, 4, true, false, true,  2, false, true>(p, stream);
         if (is_paged)               return dispatch_fwd_causal<256, 16, 4, true, true,  true,  1>(p, stream);
         if (!has_feat)              return dispatch_fwd_causal<256, 16, 4, true, false, false, 3, false, true>(p, stream);
         return                             dispatch_fwd_causal<256, 16, 4, true, true,  false, 1>(p, stream);
     }
+    if (p.D > 128 && p.D < 256 && (p.D % 8 == 0)) {
+        // Zero-copy padding for D=160, 192 (and any 136..248 multiple of 8) via D_PAD=256
+        if (is_paged)  return dispatch_fwd_causal<256, 16, 4, false, true,  true,  1>(p, stream);
+        if (!has_feat) return dispatch_fwd_causal<256, 16, 4, false, false, false, 2>(p, stream);
+        return                dispatch_fwd_causal<256, 16, 4, false, true,  false, 1>(p, stream);
+    }
+    return cudaErrorNotSupported;
+}
+
+inline cudaError_t launch_flash_attn_fwd_sm70(const FlashAttnFwdParams& p, cudaStream_t stream = 0) {
+    if (p.D <= 64)  return launch_flash_attn_fwd_d64_sm70(p, stream);
+    if (p.D <= 128) return launch_flash_attn_fwd_d128_sm70(p, stream);
+    if (p.D <= 256) return launch_flash_attn_fwd_d256_sm70(p, stream);
     return cudaErrorNotSupported;
 }
 

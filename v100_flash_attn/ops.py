@@ -18,7 +18,11 @@ class LowerTriangularMask:
 
 
 def _is_supported_dim(D: int) -> bool:
-    return D in (32, 64, 128, 256) or (64 < D < 128 and (D % 8 == 0))
+    return (
+        D in (32, 64, 128, 256)
+        or (64 < D < 128 and (D % 8 == 0))
+        or (128 < D < 256 and (D % 8 == 0))
+    )
 
 
 def _is_v100_eligible(
@@ -321,6 +325,8 @@ def flash_attn_func(
     return_attn_probs: bool = False,
     return_softmax_lse: bool = False,
     num_splits: int = 0,
+    s_aux: Optional[torch.Tensor] = None,
+    prefix_lens: Optional[torch.Tensor] = None,
 ):
     if _is_v100_eligible(q, k, v, layout_bshd=True, has_mask=False):
         sm_scale = float(softmax_scale) if softmax_scale is not None else -1.0
@@ -333,11 +339,15 @@ def flash_attn_func(
                 wl, wr, float(softcap), alibi_slopes, float(dropout_p),
                 random.getrandbits(63) if dropout_p > 0.0 else 0, 0,
                 want_lse, int(num_splits),
+                s_aux, prefix_lens,
             )
         elif (not want_lse and not num_splits and not dropout_p and not softcap
-              and wl == wr == -1 and alibi_slopes is None and _dense_training(q, k, v, 1)):
+              and wl == wr == -1 and alibi_slopes is None
+              and s_aux is None and prefix_lens is None and _dense_training(q, k, v, 1)):
             return _C.dense_train(q, k, v, sm_scale, bool(causal), True)
         else:
+            if s_aux is not None or prefix_lens is not None:
+                raise ValueError("Backward pass is not supported with s_aux or prefix_lens")
             out, lse = _V100FlashAttnFunc.apply(
                 q, k, v,
                 sm_scale, bool(causal), True,
@@ -364,7 +374,7 @@ def flash_attn_func(
 
 def varlen_block_m(head_dim: int) -> int:
     """Return the query tile size BlockM used by persistent varlen for a given head_dim."""
-    return 32 if head_dim == 256 else 64
+    return 32 if head_dim > 128 else 64
 
 
 # torch.compile custom_op wrappers for inference varlen & KV-cache paths.
@@ -418,6 +428,8 @@ if hasattr(torch.library, "custom_op"):
         graph_total_tiles: Optional[torch.Tensor],
         graph_tile_counter: Optional[torch.Tensor],
         graph_num_seqs: Optional[torch.Tensor],
+        s_aux: Optional[torch.Tensor],
+        prefix_lens: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         return _C.varlen_fwd(
             q, k, v,
@@ -428,6 +440,7 @@ if hasattr(torch.library, "custom_op"):
             alibi_slopes, dropout_p, philox_seed, philox_offset,
             return_lse, block_table, seqused_k, k_scale, v_scale,
             graph_cu_m_blocks, graph_total_tiles, graph_tile_counter, graph_num_seqs,
+            s_aux, prefix_lens,
         )
 
     @_varlen_fwd_op.register_fake
@@ -437,6 +450,7 @@ if hasattr(torch.library, "custom_op"):
         softcap, alibi_slopes, dropout_p, philox_seed, philox_offset,
         return_lse, block_table, seqused_k, k_scale, v_scale,
         graph_cu_m_blocks, graph_total_tiles, graph_tile_counter, graph_num_seqs,
+        s_aux, prefix_lens,
     ):
         out = torch.empty_like(q)
         lse = (
@@ -462,6 +476,8 @@ if hasattr(torch.library, "custom_op"):
         num_splits: int,
         k_scale: Optional[torch.Tensor],
         v_scale: Optional[torch.Tensor],
+        s_aux: Optional[torch.Tensor],
+        prefix_lens: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         return _C.kvcache_fwd(
             q, k_cache, v_cache,
@@ -469,6 +485,7 @@ if hasattr(torch.library, "custom_op"):
             softmax_scale, is_causal,
             window_size_left, window_size_right, softcap,
             alibi_slopes, return_lse, num_splits, k_scale, v_scale,
+            s_aux, prefix_lens,
         )
 
     @_kvcache_fwd_op.register_fake
@@ -476,6 +493,7 @@ if hasattr(torch.library, "custom_op"):
         q, k_cache, v_cache, cache_seqlens, block_table,
         softmax_scale, is_causal, window_size_left, window_size_right,
         softcap, alibi_slopes, return_lse, num_splits, k_scale, v_scale,
+        s_aux, prefix_lens,
     ):
         out = torch.empty_like(q)
         lse = (
@@ -528,6 +546,8 @@ def flash_attn_varlen_func(
     k_scale: Optional[torch.Tensor] = None,
     v_scale: Optional[torch.Tensor] = None,
     graph_metadata: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = None,
+    s_aux: Optional[torch.Tensor] = None,
+    prefix_lens: Optional[torch.Tensor] = None,
 ):
     sm_scale = float(softmax_scale) if softmax_scale is not None else -1.0
     wl, wr = int(window_size[0]), int(window_size[1])
@@ -537,9 +557,17 @@ def flash_attn_varlen_func(
     if graph_metadata is not None:
         g_cu_m, g_tot, g_cnt, g_ns = graph_metadata
 
-    if block_table is not None or graph_metadata is not None or not (q.requires_grad or k.requires_grad or v.requires_grad):
-        if (block_table is not None or graph_metadata is not None) and (q.requires_grad or k.requires_grad or v.requires_grad):
-            raise ValueError("Backward pass is not supported for paged or graph-safe varlen attention")
+    if (
+        block_table is not None
+        or graph_metadata is not None
+        or s_aux is not None
+        or prefix_lens is not None
+        or not (q.requires_grad or k.requires_grad or v.requires_grad)
+    ):
+        if (block_table is not None or graph_metadata is not None or s_aux is not None or prefix_lens is not None) and (
+            q.requires_grad or k.requires_grad or v.requires_grad
+        ):
+            raise ValueError("Backward pass is not supported for paged, graph-safe, s_aux, or prefix_lens varlen attention")
         out, lse = _varlen_fwd_op(
             q, k, v,
             cu_seqlens_q, cu_seqlens_k,
@@ -549,6 +577,7 @@ def flash_attn_varlen_func(
             random.getrandbits(63) if dropout_p > 0.0 else 0, 0,
             want_lse, block_table, seqused_k, k_scale, v_scale,
             g_cu_m, g_tot, g_cnt, g_ns,
+            s_aux, prefix_lens,
         )
     else:
         out, lse = _V100FlashAttnVarlenFunc.apply(
@@ -585,6 +614,8 @@ def flash_attn_with_kvcache(
     return_softmax_lse: bool = False,
     k_scale: Optional[torch.Tensor] = None,
     v_scale: Optional[torch.Tensor] = None,
+    s_aux: Optional[torch.Tensor] = None,
+    prefix_lens: Optional[torch.Tensor] = None,
 ):
     B = q.size(0)
     if isinstance(cache_seqlens, int):
@@ -611,7 +642,8 @@ def flash_attn_with_kvcache(
                 k.stride(-1) == v.stride(-1) == 1 and cache_seqlens.is_cuda and
                 (block_table is None or block_table.is_cuda)):
             if (q.size(1) == k.size(1) == 1 and q.size(3) in (64, 128)
-                    and num_splits == 0 and os.getenv("V100_FA_SPLIT_BYTES", "0") == "0"):
+                    and num_splits == 0 and os.getenv("V100_FA_SPLIT_BYTES", "0") == "0"
+                    and s_aux is None and prefix_lens is None):
                 out, lse = _C.kvcache_append_fwd(
                     q, k_cache, v_cache, cache_seqlens, block_table,
                     float(softmax_scale) if softmax_scale is not None else -1.0, bool(causal),
@@ -645,6 +677,7 @@ def flash_attn_with_kvcache(
         wl, wr, float(softcap), alibi_slopes,
         bool(return_softmax_lse), int(num_splits),
         k_scale, v_scale,
+        s_aux, prefix_lens,
     )
     if return_softmax_lse:
         return out, lse
